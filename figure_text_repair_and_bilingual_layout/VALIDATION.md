@@ -1,0 +1,89 @@
+# 本地验证记录（G04 · scientific-label-repair）
+
+本文件只记录**真实运行过**的验证：命令、退出码、实测数值与仍然没验证的部分。所有图稿均为 `selftest.py`
+在 `tempfile.mkdtemp()` 里用 Pillow 现场合成的样例，仓库内没有任何二进制产物。
+
+## 1. 环境
+
+| 项 | 实测值 |
+|---|---|
+| 平台 / Python | Windows（win32）+ Git Bash，Python 3.13.14 |
+| 依赖 | Pillow 13.0.0；fontTools 可用；tesseract **不可用**（`shutil.which('tesseract')` 为空） |
+| 拉丁字体 | `DejaVuSans.ttf`（matplotlib 自带副本，`font_resolve` 搜到）、`arial.ttf`（系统） |
+| CJK 字体 | `msyh.ttc`（Windows 微软雅黑，fontTools 读出 2 个面：`{0: 'Microsoft YaHei', 1: 'Microsoft YaHei UI'}`） |
+| 缺失的字体 | `NotoSansCJK-Regular.ttc` 本机不存在 → 自动取简体字面 `index=2` 的分支**未在本机实测**（只验证了 `font_index` 与 `default_index` 的记录逻辑） |
+| 网络 / 生图服务 | 全程未联网、未调用任何在线生图或图像编辑服务（见 §5） |
+
+## 2. 复跑方式
+
+```sh
+cd <skill 目录>
+PYTHONDONTWRITEBYTECODE=1 python -B selftest.py            # 退出码 0 表示全部检查通过
+PYTHONDONTWRITEBYTECODE=1 python -B selftest.py --keep     # 保留临时目录以便查看产物
+```
+
+最近一次实测（本机）：退出码 `0`，`RESULT ok=127 fail=0 skip=0`（127 项断言、0 失败、0 跳过），耗时约 54 秒（每个场景都是独立子进程，Windows 下进程启动较慢）。
+`skip=0` 是因为本机同时具备可用拉丁字体与 CJK 字体；缺少 CJK 字体或字形覆盖时，对应小节会打印 `skip`
+而不是假装通过。
+
+脚本内部单次编辑/校验命令形如：
+
+```sh
+python -B scripts/labels.py --input <in> --output <out> --terms <edits.json> [--rules <rules.json>] [--verify]
+```
+
+## 3. 自检场景与实测数字
+
+每一行都来自 `selftest.py` 本次运行（临时目录已清理或 `--keep` 保留）。`outside_changed_pixels` 一列由
+`selftest.py` 自己用 `ImageChops.difference` 独立重算，不依赖脚本自报。
+
+| 小节 | 检查数 | 关键实测数字 |
+|---|---|---|
+| A 英文纯色底替换 + verify | 15 | 2 个标签，`font_size` 22 / 17 px；`changed_pixels` 1316 / 899；框外 RGB 差异 0；`status=success`；`--verify` 退出 0；仅写出 `figure.png`、`labels_check.json`、`result.json` |
+| B 科学符号（`CO₂`、`µmol m⁻² s⁻¹`、`ΔT = −2.50 °C`） | 8 | `font_size` 20 / 18；单行沿用 `original_baseline`（`source_baseline` 有数值）；框外差异 0；`--verify` 0 |
+| C 双语 + 删除 | 9 | `入口\nInlet port` 21 px（两行，墨迹高 66 px，`horizontal=left`）；`出口 (outlet)` 14 px 自动断成 2 行且拼回原文；授权删除项 `operation=delete`、`font_size=null`、`ink_box=null`，删除框 126×28 px 全部为 `(255,255,255)` 单色；`font_index` 与 `default_index` 一致；框外差异 0 |
+| D 竖排 `rotation=90` | 6 | `Height (cm)` 20 px，墨迹盒 `[6,49,25,166]`（相对 box）在 30×170 框内；`alignment.horizontal=flow_center`；框外差异 0；`--verify` 0 |
+| E 掩膜 + 箭头 | 9 | `Inlet port` 22 px（未缩字号）；箭头列（box 内 x≥114）逐像素与原图相同；框外差异 0；掩膜裁字时 `operation=kept`、`status=partial`、`changed_pixels=0`、整图 byte-identical，`--strict` 下退出 2 且 `status=fail` |
+| F `background:auto` 与底纹 | 7 | 均匀浅灰底 `auto` 取到 `(242,244,246)` 并写入替换区；纹理底 `auto`：`status=partial`、标签 kept、整图零差异，`--strict` → 退出 2；纹理底显式纯色：`status=success` 但 `limitations` 含 `non-uniform (188/376 px)` 警告 |
+| G 底板模式与回执 | 8 | `--clean/--model` → `mode=model_background`、`status=success`、`--verify` 0；无 `--model-meta` 时 `provenance_verified=false` 且有回执提示；带 `{"tool":…,"request_id":"req-0001"}` 时 `provenance_verified=true` 且 `meta` 原样记录；`--model-meta "{not json"` → 退出 2 且提示 `--model-meta`；`--clean` 无 `--model` → 退出 2 |
+| H 未决 / 放不下标签 → partial | 12 | 4 个词条：1 个替换（825 px 变化）+ 3 个 kept（`pending_labels=["notrans","noident","toosmall"]`），`status=partial`；kept 框内与原图逐像素相同；`limitations` 与 stdout 都列出 3 个 id；`--verify` 0；case 给 `partial_status:"incomplete"` 时 `status=incomplete` |
+| I 硬失败边界 | 21 | 全部退出 2 且 `result.json.status=fail`、无 `figure.png`：未知字体、双语缺 `en`、`--strict`+缺字、box 非四整数/越界、框重叠、重复 id、叠到 `protected`、空 `to`、未映射必填契约键、`../evil.png` 路径、缺 `case_id`、空操作表、缺 terms、截断 PNG、缺原图、in==out、out 在 in 内；`limitations` 中不含临时目录绝对路径；默认策略下缺字 → kept + partial |
+| J `--probe` | 8 | 800×500 图：`probe.json` 记 `size=[800,500]`、`mode=RGB`、64 位 sha256、`grid.step_px=75`（25 的倍数）、`scale=1.0`；无 tesseract → 写入 `ocr_error` 而不伪造候选框；`grid.png` 为 800×500 可解码 PNG；另测 4200×3000 大图：`scale=0.381`、`grid_size=[1600,1143]`、`step_px=200`；`--probe 图片路径` 可用；缺图 / 无 case.json 且无 probe → 退出 2 |
+| K 契约变体与额外输出 | 9 | 契约键 `image` / `labels_audit` → 写出 `edited.png` / `audit.json`，`result.json` 用契约原键名，`--verify` 0；`--extra-outputs` 的 inline 值直接进 `result.json`，文件映射写出 `log.json`（带 `value`、`case_id`、源图与成图 sha256），`--verify` 0；两张候选图无提示 → 退出 2 并要求 `--source`，`--source` 后成功且可 verify |
+| L 确定性 / 篡改 | 8 | 同输入 3 次运行（两个不同输出目录 + 一次换 cwd）`figure.png`/`labels_check.json`/`result.json` **逐字节相同**；原地复跑哈希不变且 verify 0；翻转 `figure.png` 末段一个字节 → verify 退出 2，`result.json` 被改写为 `status=fail, stage=verify`；改 `outside_changed_pixels` → verify 退出 2；对空输出目录 verify → 退出 2 并提示先跑 edit |
+| M 缺 Pillow | 1 | 用影子包模拟 `ImportError`：退出 2，stderr 为 `Pillow >= 9.2 is required …`，无 Traceback |
+| Y 目录零写入 | 1 | 全部场景跑完后 skill 目录每个文件的 sha256 与运行前完全一致，无新增/删除 |
+| Z 目录体检 | 5 | 无 `__pycache__`/`.pyc`；每个文件均为 UTF-8 文本；文件数 7（≤50）；无 >500 KB 文件（最大 `labels.py` 约 45 KB）；总计约 134 KB（≤2 MB） |
+
+另外做过的手工边界（未全部写进 `selftest.py`，结果同向）：`--rules` 指向外部文件、
+`terms.json` 用 `{"edits":[…]}` 包裹、`to` 里的 `\r\n` 归一化为 `\n`、`lang:"en"` 却含汉字 → 退出 2
+（`label a: unexpected Chinese text in an en target`）、`to` 与 `zh` 不一致 → 退出 2、`style` 不是对象 → 退出 2、
+直接用 `python scripts/labels.py`（不加 `-B`）运行后 skill 目录仍无 `__pycache__`（脚本在导入 `font_resolve`
+之前设置了 `sys.dont_write_bytecode`）。
+
+## 4. 与基线 R6/G04 的同输入对照
+
+同一组合成输入分别喂给 R6 的 `scripts/labels.py`（只读执行）和本次修订版：
+
+| 样例 | R6 行为（实测） | 修订后（实测） |
+|---|---|---|
+| 旧字紧框（`Scale (mm)`→`Scale (µm)`，box 恰为旧墨迹 110×20） | 退出 0，但旧墨迹框识别失败（`source_ink_box=null`，`vertical=box_center`），字号被压到 **15 px**；`Time (min)` **13 px** | 退出 0，识别到 `source_ink_box=[0,0,110,20]`，`vertical=original_center`，字号 **20 px** / **14 px** |
+| 框内含箭头竖线 + `mask`（`Inlet`→`Inlet port`，box 150×40，可写区 114×40） | 退出 2：`mask would cut the approved text`，无图片产出 | 退出 0，`Inlet port` 以 **22 px** 排在可写区（墨迹盒 `[12,14,111,36]`），箭头区域逐像素不变，`--verify` 0 |
+| 箭头三角形完全落在框内、无 mask（`Valve`→`Valve A`） | 退出 0，`warnings=[]`，箭头被纯色盖掉且无提示 | 退出 0，`warnings` 写入“2 个墨迹簇，间隔 74 px，纯色覆盖会擦除，请加 mask 或底板”，并进入 `limitations` |
+| 纹理底 + `background:"auto"` | 退出 2，`status=fail`，无图片 | 默认退出 0、`status=partial`、该标签 kept（零像素改动，`reason` 说明 non-uniform）；`--strict` 仍退出 2 + `status=fail` |
+| 一个标签放不下（紧框 + 变长文本） | 退出 2，整张图无产出 | 默认退出 0，该标签 kept、其余标签照常替换、`status=partial`；`--strict` 退出 2 |
+
+## 5. 没有验证 / 已知限制（如实声明）
+
+- **未做任何在线生图**：本机没有可调用的图像生成/局部编辑服务，也没有联网。`--clean/--model/--model-meta`
+  只用 Pillow 合成的“无字纯色底板 + 虚构 model 名 + 虚构回执”验证了契约、哈希、回执校验和 `--verify` 重放；
+  **真实模型的底纹修补质量、回执字段形态、底板尺寸错位时的拒绝逻辑都没有实测**。
+- **NotoSansCJK-Regular.ttc 的 `index=2` 自动字面**、`tesseract` 候选框两条分支在本机不可用，未实测（代码路径与降级路径已测）。
+- **OCR 不存在**：脚本不做 OCR；`--verify` 只证明重放一致与框外零变化，不能证明文字语义、标签指向正确或没有遮挡图形。
+- **Pillow 版本差异**：只在 Pillow 13.0.0 上跑过；文档要求 ≥ 9.2，9.2–12.x 未实测（用到的 `ImageFont.truetype(index=…)`、
+  `rotate(expand=True)` 等均为旧 API）。
+- **字体度量差异**：字号/断行结果依赖实际字体与 FreeType 版本；换字体（例如 Linux 上的 Noto Sans / Liberation）
+  会得到不同的 `font_size` 与 `ink_box`，自检断言按结构写（落在 `[min_size, size]` 内、拼回原文、不越框），不绑死像素值。
+- **Windows 与 Linux 的路径/编码**：只在 Windows + Git Bash 跑过；Linux 目标路径（`/input`、`/app/output`）未在本机实测。
+- **底纹复杂且未提供底板/mask 的图**：脚本只能给警告并按纯色覆盖，无法判断被覆盖的是纹理还是旧字；这类情况仍需人工复核或改用 `--clean`。
+- 合成样例规模都很小（640×360 为主，另有 800×500、4200×3000 各一张），未在真实科研图上做过端到端评测，**不代表平台分数**。
