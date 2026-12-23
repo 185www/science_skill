@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Export a pptx to a real PDF using the first available local converter. Engine order: LibreOffice (soffice) -> Microsoft PowerPoint COM (Windows) ->..."""
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -54,6 +55,20 @@ def run(args, timeout, env=None):
 
 def _tail(s, n=400):
     return (s or '').strip()[-n:]
+
+_ABS_PATH_RE = re.compile(r'(?:[A-Za-z]:[\\/]|/)[^\s"\'<>|]+')
+
+def _redact_paths(s):
+    """Strip absolute host directories from converter output before it is
+    logged into result.json: paths become basenames so results stay portable
+    and contain no /tmp, /home or C:\\ users paths."""
+    def repl(m):
+        raw = m.group(0)
+        cut = len(raw.rstrip('.,;:)'))
+        path, tail = raw[:cut], raw[cut:]
+        name = path.replace('\\', '/').rstrip('/').rsplit('/', 1)[-1]
+        return (name or '*') + tail
+    return _ABS_PATH_RE.sub(repl, s or '')
 
 def which(names):
     return next((shutil.which(x) for x in names if shutil.which(x)), None)
@@ -191,9 +206,9 @@ def export_soffice(pptx, pdf, soffice=None, log=None):
                    % (name, os.path.basename(exe), os.path.basename(cmd[-1]), code,
                       'yes' if produced else 'no'))
         if _tail(out):
-            log.append('soffice[%s]: stdout tail: %s' % (name, _tail(out)))
+            log.append('soffice[%s]: stdout tail: %s' % (name, _redact_paths(_tail(out))))
         if _tail(err):
-            log.append('soffice[%s]: stderr tail: %s' % (name, _tail(err)))
+            log.append('soffice[%s]: stderr tail: %s' % (name, _redact_paths(_tail(err))))
         if produced:
             os.makedirs(os.path.dirname(os.path.abspath(pdf)) or '.', exist_ok=True)
             shutil.copyfile(cand, pdf)
@@ -240,7 +255,8 @@ def export_powerpoint(pptx, pdf):
     code, out, err = run([exe, '-NoProfile', '-Command', ps], timeout=180)
     if 'EXPORT_OK' in out and os.path.isfile(pdf) and os.path.getsize(pdf) > 1000:
         return True, 'powerpoint-com'
-    return False, 'powerpoint com failed: %s %s' % (out[-300:], err[-200:])
+    return False, 'powerpoint com failed: %s %s' % (_redact_paths(out[-300:]),
+                                                    _redact_paths(err[-200:]))
 
 def export_pdf(pptx, pdf, prefer=None):
     """Return (ok, engine, log_lines). Never fabricates a PDF."""

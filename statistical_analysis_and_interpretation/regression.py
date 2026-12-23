@@ -11,15 +11,18 @@ import math
 from pathlib import Path
 
 from d2_common import (VERSION, UNIT_CANDIDATES, VALUE_CANDIDATES, LinearAlgebraError, SkillFailure,
-                       chi2_sf, correlation_summary, copy_self, describe, find_input, fmt,
-                       f_sf, load_case, mean, norm_ppf, ols_fit, parse_contract, read_input,
-                       resolve_unit, sd, shapiro_wilk, structural_sniff, t_ppf,
-                       t_sf_two_sided, to_float, us, unit_phrase, write_audit_files,
-                       write_failed_result, write_json, write_text, ensure_parent)
+                       apply_verify, build_assumptions, build_comparison, build_plan,
+                       chi2_sf, correlation_summary, copy_self, data_quality, describe,
+                       find_input, fmt, f_sf, load_case, mean, norm_ppf, ols_fit,
+                       parse_contract, read_input, reconcile_tests, resolve_unit, sd,
+                       shapiro_wilk, structural_sniff, t_ppf, t_sf_two_sided, to_float, us,
+                       unit_phrase, write_audit_files, write_failed_result, write_json,
+                       write_text, ensure_parent)
 
 DEFAULT_CONTRACT = {"analysis": "regression.json", "report": "report.md",
                     "audit": "audit.json", "residuals": "residuals.csv",
-                    "plots": "residual_plots.svg", "script": "regression.py"}
+                    "plots": "residual_plots.svg", "script": "regression.py",
+                    "plan": "analysis_plan.json", "assumptions": "assumptions.json"}
 
 def _order_key(rec):
     """Sort key for --order-by: numeric order values first, then text values."""
@@ -134,7 +137,9 @@ def make_svg_plots(fitted, residuals, path):
         fh.write("\n".join(parts) + "\n")
 
 def build_report(case_id, status, unit, unit_source, coef, fitstats, resid_diag, corr,
-                 warnings, limitations, y_col, x_cols, n, unit_col, order_by, hc3_present):
+                 warnings, limitations, y_col, x_cols, n, unit_col, order_by, hc3_present,
+                 assumptions_obj=None, plan_obj=None, reconciliation=None, post_hoc=False,
+                 requested_test=None):
     lines = ["# OLS regression report", "",
              "- case_id: %s" % case_id, "- status: %s" % status,
              "- model: y = %s ~ %s + intercept (OLS, Householder QR)" % (y_col, " + ".join(x_cols)),
@@ -168,6 +173,31 @@ def build_report(case_id, status, unit, unit_source, coef, fitstats, resid_diag,
                                             fmt(fitstats.get("f")), fmt(fitstats.get("p"))),
               "- RMSE = %s%s, residual SD = %s%s" % (fmt(fitstats.get("rmse")), us(unit),
                                                       fmt(fitstats.get("residual_sd")), us(unit))]
+    if assumptions_obj:
+        lines += ["", "## Analysis plan and assumption checks", ""]
+        lines.append("- test requested: %s; target model: OLS with intercept" % requested_test)
+        if plan_obj:
+            lines.append("- planned tests: %s" % "; ".join(
+                "%s (%s)" % (t.get("id"), t.get("test")) for t in plan_obj.get("planned_tests", [])))
+            mult = plan_obj.get("multiplicity", {})
+            lines.append("- multiplicity: %s (family size %s)" % (
+                mult.get("method"), mult.get("family_size")))
+            lines.append("- missing-data rule: %s" % plan_obj.get("missing_data", {}).get("rule"))
+            lines.append("- effect-size definition: %s" % plan_obj.get("effect_size", {}).get("definition"))
+        for chk in assumptions_obj.get("checks", []):
+            val = chk.get("passed")
+            lines.append("- assumption check %s: %s" % (
+                chk.get("check"), "passed" if val is True else
+                "FAILED" if val is False else "not testable"))
+        lines.append("- recommended test: %s; chosen test: %s; assumption-driven switch: %s" % (
+            assumptions_obj.get("recommended_test"), assumptions_obj.get("chosen_test"),
+            "yes" if assumptions_obj.get("assumption_driven_switch") else "no"))
+        lines.append("- selection rule: %s" % assumptions_obj.get("selection_rule"))
+        if reconciliation:
+            lines.append("- planned tests: %s; reported: %s; omitted: %s" % (
+                ", ".join(reconciliation["planned_tests"]),
+                ", ".join(reconciliation["reported_tests"]),
+                ", ".join(reconciliation["omitted_tests"]) or "none"))
     if corr:
         lines += ["", "## Correlation summary (Pearson / Spearman)", ""]
         for key, entry in sorted(corr.get("pearson", {}).items()):
@@ -209,6 +239,9 @@ def main(argv=None):
     ap.add_argument("--order-by", help="column defining residual order for Durbin-Watson")
     ap.add_argument("--alpha", type=float, default=0.05)
     ap.add_argument("--ci-level", type=float, default=0.95)
+    ap.add_argument("--verify", action="store_true",
+                    help="replay the same command into a fresh temp dir and compare every "
+                         "artifact by SHA-256; mismatch rewrites result.json as failed")
     ap.add_argument("--task")
     ap.add_argument("--expected-unit")
     ap.add_argument("--table")
@@ -281,6 +314,14 @@ def main(argv=None):
             args.expected_unit, case, args.unit, header, args.task)
         warnings.extend(unit_warnings)
         kept, audit_rows = clean_rows(header, body, y_col, x_cols, args.unit, args.order_by)
+        dq = data_quality(len(body), audit_rows)
+        if dq["exclusion_rate"] > 0.2 and dq["input_rows"]:
+            msg = ("more than 20%% of input rows were excluded during cleaning (%d of %d); "
+                   "inspect the audit trail" % (dq["excluded_rows"], dq["input_rows"]))
+            if msg not in warnings:
+                warnings.append(msg)
+            if msg not in limitations:
+                limitations.append(msg)
         if args.order_by:
             kept.sort(key=_order_key)
         else:
@@ -305,6 +346,39 @@ def main(argv=None):
         if sst <= 0.0:
             limitation = "outcome is constant; R^2/F/p, coefficients and residual diagnostics are undefined and null"
             limitations.append(limitation)
+            const_planned = [{"id": "overall_f", "role": "primary", "test": "ols_f",
+                              "post_hoc": False,
+                              "description": "overall F of the OLS model"}]
+            const_planned += [{"id": "coef:%s" % term, "role": "coefficient", "test": "ols_t",
+                               "post_hoc": False,
+                               "description": "two-sided classical t test for %s" % term}
+                              for term in (["intercept"] + list(x_cols))]
+            const_plan = build_plan(
+                case_id, "OLS with intercept (Householder QR)", args.alpha, args.ci_level,
+                const_planned,
+                {"method": "none", "family_size": len(const_planned),
+                 "note": "classical coefficient tests are reported per term; overall F is the "
+                         "primary omnibus test"},
+                {"rule": "complete-case exclusion; missing/non-numeric rows are audited, never imputed",
+                 **dq},
+                {"primary": "standardized beta for predictors (scaled classical CI)",
+                 "note": "outcome constant: all effects are null"},
+                hypotheses={"null": "no linear association between predictors and outcome",
+                            "alternative": "two-sided linear association"},
+                extras={"y_column": y_col, "x_columns": list(x_cols),
+                        "order_by": args.order_by})
+            const_assumptions = build_assumptions(
+                case_id, "OLS with intercept (Householder QR)", args.alpha,
+                [{"check": "sample_size", "passed": n > p,
+                  "detail": {"n": n, "parameters": p}},
+                 {"check": "outcome_variance", "passed": False,
+                  "detail": {"sst": sst, "note": "outcome is constant; model is undefined"}}],
+                "none (outcome constant)", "none (outcome constant)", False,
+                "outcome has zero variance: OLS R^2/F/t/CI are undefined and reported as null",
+                dq, limitations, notes=["test requested: regression"])
+            write_json(out_dir / paths["plan"], const_plan)
+            write_json(out_dir / paths["assumptions"], const_assumptions)
+            const_recon = reconcile_tests(const_planned, const_planned)
             write_audit_files(out_dir, paths["audit"], audit_rows)
             write_json(out_dir / paths["analysis"], {
                 "case_id": case_id, "status": "partial", "error_reason": limitation,
@@ -317,14 +391,24 @@ def main(argv=None):
                 "warnings": warnings})
             write_text(out_dir / paths["report"], build_report(
                 case_id, "partial", unit_label, unit_source, [], {}, {}, None, warnings,
-                limitations, y_col, x_cols, n, args.unit, args.order_by, False))
-            write_json(out_dir / "result.json", {
+                limitations, y_col, x_cols, n, args.unit, args.order_by, False,
+                assumptions_obj=const_assumptions, plan_obj=const_plan,
+                reconciliation=const_recon, requested_test="regression"))
+            copy_self(out_dir / paths["script"], __file__)
+            const_result = {
                 "case_id": case_id, "status": "partial", "script_version": VERSION,
                 "analysis": paths["analysis"], "report": paths["report"],
                 "audit": paths["audit"], "residuals": None, "plots": None,
-                "script": paths["script"], "warnings": warnings, "limitations": limitations,
-                "inputs": {"file": meta.get("file"), "sha256": meta.get("sha256")}})
-            copy_self(out_dir / paths["script"], __file__)
+                "script": paths["script"], "plan": paths["plan"],
+                "assumptions": paths["assumptions"],
+                "omitted_tests": const_recon["omitted_tests"],
+                "unexpected_tests": const_recon["unexpected_tests"], "post_hoc": False,
+                "warnings": warnings, "limitations": limitations,
+                "inputs": {"file": meta.get("file"), "sha256": meta.get("sha256")}}
+            write_json(out_dir / "result.json", const_result)
+            if args.verify:
+                _, ok = apply_verify(out_dir, const_result, __file__, sys.argv[1:])
+                return 0 if ok else 2
             return 0
         try:
             fit = ols_fit(X, y)
@@ -361,7 +445,11 @@ def main(argv=None):
                          "ci_lower": lo, "ci_upper": hi, "df": df_resid})
         for j, name in enumerate(x_cols, start=1):
             if ysd and x_sds[j - 1]:
-                coef[j]["standardized_beta"] = beta[j] * x_sds[j - 1] / ysd
+                ratio = x_sds[j - 1] / ysd
+                coef[j]["standardized_beta"] = beta[j] * ratio
+                if coef[j].get("ci_lower") is not None:
+                    coef[j]["standardized_beta_ci_lower"] = coef[j]["ci_lower"] * ratio
+                    coef[j]["standardized_beta_ci_upper"] = coef[j]["ci_upper"] * ratio
         hc3_present = False
         if not perfect:
             w = [e * e / ((1.0 - h) ** 2) if h < 1.0 else 0.0 for e, h in zip(resid, leverage)]
@@ -443,9 +531,90 @@ def main(argv=None):
         resid_diag = {"summary": resid_summary, "shapiro_wilk": sw, "breusch_pagan": bp,
                       "durbin_watson": dw, "vif": vif,
                       "flagged_observations": flagged}
+        # ------------------------------------------------ plan / assumptions / comparisons
+        planned_tests = [{"id": "overall_f", "role": "primary", "test": "ols_f",
+                          "post_hoc": False,
+                          "description": "overall F of the OLS model"},
+                         ] + [{"id": "coef:%s" % c["term"], "role": "coefficient",
+                               "test": "ols_t", "post_hoc": False,
+                               "description": "two-sided classical t test for %s" % c["term"]}
+                              for c in coef]
+        plan_obj = build_plan(
+            case_id, "OLS with intercept (Householder QR)", args.alpha, args.ci_level,
+            planned_tests,
+            {"method": "none", "family_size": len(planned_tests),
+             "note": "classical coefficient tests are reported per term; overall F is the "
+                     "primary omnibus test"},
+            {"rule": "complete-case exclusion; missing/non-numeric rows are audited, never imputed",
+             **dq},
+            {"primary": "standardized beta for predictors (classical CI scaled by sd_x/sd_y)",
+             "note": "coefficients are reported on the original measurement scale %r"
+                     % (unit_label or "unspecified")},
+            hypotheses={"null": "no linear association between predictors and outcome",
+                        "alternative": "two-sided linear association"},
+            extras={"y_column": y_col, "x_columns": list(x_cols),
+                    "order_by": args.order_by})
+        bp_passed = None if bp.get("p") is None else bool(bp["p"] >= args.alpha)
+        sw_passed = None if sw.get("p") is None else bool(sw["p"] >= args.alpha)
+        if len(x_cols) > 1 and vif:
+            vif_passed = all(v is not None and v < 5.0 for v in vif.values())
+        else:
+            vif_passed = None
+        if args.order_by and dw is not None:
+            dw_passed = bool(1.5 <= dw <= 2.5)
+        else:
+            dw_passed = None
+        checks = [
+            {"check": "sample_size", "passed": n > p,
+             "detail": {"n": n, "parameters": p, "n_per_parameter": n / p}},
+            {"check": "residual_normality", "method": "Shapiro-Wilk on residuals",
+             "passed": sw_passed, "n": sw.get("n"), "W": sw.get("W"), "p": sw.get("p"),
+             "note": "p >= alpha is treated as not rejecting normality; n < 3 or constant "
+                     "residuals -> not testable"},
+            {"check": "homoscedasticity", "method": "Breusch-Pagan LM (df = p-1)",
+             "passed": bp_passed, "lm": bp.get("lm"), "df": bp.get("df"), "p": bp.get("p")},
+            {"check": "multicollinearity", "method": "VIF (threshold 5)",
+             "passed": vif_passed, "vif": vif,
+             "note": "single predictor -> VIF not applicable (null)"},
+            {"check": "independence", "method": "Durbin-Watson (threshold 1.5-2.5)",
+             "passed": dw_passed, "durbin_watson": dw,
+             "note": "requires --order-by for a meaningful row sequence"},
+            {"check": "influential_observations", "passed": None,
+             "detail": {"flagged_rows": [f["row"] for f in flagged], "retained": True},
+             "note": "diagnostic only: flagged rows are reported and retained, never auto-deleted"},
+        ]
+        recommended = ("ols_hc3" if (bp_passed is False or sw_passed is False)
+                       else "ols_classical")
+        assumptions_obj = build_assumptions(
+            case_id, "OLS with intercept (Householder QR)", args.alpha, checks,
+            recommended, "ols_classical+HC3_sensitivity", False,
+            "classical OLS SE plus HC3 sandwich SE are always reported; the recommended "
+            "inference is HC3 when Breusch-Pagan or residual Shapiro-Wilk rejects at alpha; "
+            "no model is switched silently",
+            dq, limitations, notes=["test requested: regression"])
+        comparisons = []
+        for c in coef:
+            eff = None
+            if c.get("standardized_beta") is not None:
+                eff = {"standardized_beta": c["standardized_beta"],
+                       "standardized_beta_ci_lower": c.get("standardized_beta_ci_lower"),
+                       "standardized_beta_ci_upper": c.get("standardized_beta_ci_upper")}
+            comparisons.append(build_comparison(
+                c["term"], c["term"], c["estimate"], unit_label, c.get("ci_lower"),
+                c.get("ci_upper"), args.ci_level, "ols_t", c.get("t"), c.get("df"),
+                c.get("p"), c.get("p"), "none", len(coef), n, eff, args.alpha,
+                post_hoc=False))
+        reported_tests = [{"id": "overall_f", "test": "ols_f", "p": overall_p}]
+        reported_tests += [{"id": "coef:%s" % c["term"], "test": "ols_t", "p": c.get("p")}
+                           for c in coef]
+        recon = reconcile_tests(planned_tests, reported_tests)
+        write_json(out_dir / paths["plan"], plan_obj)
+        write_json(out_dir / paths["assumptions"], assumptions_obj)
         report = build_report(case_id, status, unit_label, unit_source, coef, fitstats,
                               resid_diag, corr, warnings, limitations, y_col, x_cols, n,
-                              args.unit, args.order_by, hc3_present)
+                              args.unit, args.order_by, hc3_present,
+                              assumptions_obj=assumptions_obj, plan_obj=plan_obj,
+                              reconciliation=recon, requested_test="regression")
         analysis_obj = {
             "case_id": case_id, "status": status,
             "design": "OLS with intercept (Householder QR)",
@@ -455,7 +624,11 @@ def main(argv=None):
             "r_squared": r2, "adj_r_squared": fitstats["adj_r_squared"],
             "f": fstat, "df1": p - 1, "df2": df_resid, "p": overall_p,
             "rmse": rmse, "residual_sd": residual_sd,
-            "coefficients": coef, "overall_fit": fitstats,
+            "coefficients": coef, "comparisons": comparisons,
+            "overall_fit": fitstats, "assumption_driven_switch": False,
+            "post_hoc": False, "test_reconciliation": recon,
+            "omitted_tests": recon["omitted_tests"],
+            "unexpected_tests": recon["unexpected_tests"],
             "residual_diagnostics": resid_diag, "correlation": corr,
             "input": meta, "warnings": warnings, "limitations": limitations,
         }
@@ -472,13 +645,20 @@ def main(argv=None):
                             fmt(rec["residual"]), fmt(rec["studentized_residual"]),
                             fmt(rec["leverage"]), fmt(rec["cooks_d"]),
                             "|".join(rec["flags"])])
-        write_json(out_dir / "result.json", {
+        result = {
             "case_id": case_id, "status": status, "script_version": VERSION,
             "analysis": paths["analysis"], "report": paths["report"],
             "audit": paths["audit"], "residuals": paths["residuals"],
             "plots": paths["plots"], "script": paths["script"],
+            "plan": paths["plan"], "assumptions": paths["assumptions"],
+            "omitted_tests": recon["omitted_tests"],
+            "unexpected_tests": recon["unexpected_tests"], "post_hoc": False,
             "warnings": warnings, "limitations": limitations,
-            "inputs": {"file": meta.get("file"), "sha256": meta.get("sha256")}})
+            "inputs": {"file": meta.get("file"), "sha256": meta.get("sha256")}}
+        write_json(out_dir / "result.json", result)
+        if args.verify:
+            _, ok = apply_verify(out_dir, result, __file__, sys.argv[1:])
+            return 0 if ok else 2
         return 0
     except SkillFailure as exc:
         write_failed_result(out_dir, case_id, str(exc), paths, limitations, warnings)

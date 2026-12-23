@@ -270,7 +270,7 @@ SRC_W, SRC_H = 9144000, 6858000
 TPL_W, TPL_H = 12192000, 6858000
 
 
-def build_source_deck(path):
+def build_source_deck(path, overflow=False):
     W, H = SRC_W, SRC_H
     layouts = layouts_for(W, H)
     files = {}
@@ -328,6 +328,11 @@ def build_source_deck(path):
              '<a:p><a:pPr lvl="0" marL="285750"/><a:r><a:rPr lang="en-US" sz="1400" b="1"><a:solidFill><a:srgbClr val="008000"/></a:solidFill></a:rPr><a:t>Li dendrites grow at 2.5 mA/cm2</a:t></a:r></a:p>'
              '<a:p><a:pPr lvl="1" marL="571500"/><a:r><a:rPr lang="en-US" sz="1400" b="1"><a:solidFill><a:srgbClr val="008000"/></a:solidFill></a:rPr><a:t>Capacity retention 82%% after 500 cycles</a:t></a:r></a:p></p:txBody></p:sp>'
              % xfrm(365760, 1371600, 8412480, 5029200))
+    if overflow:
+        long_paras = ''.join(
+            '<a:p><a:r><a:rPr lang="en-US" sz="1400"/><a:t>Overflow body line %d keeps tested evidence wording.</a:t></a:r></a:p>' % j
+            for j in range(1, 25))
+        body2 = body2.replace('</p:txBody></p:sp>', long_paras + '</p:txBody></p:sp>', 1)
     s2 = [title2, body2]
     # slide 3: Title Only + free table, cropped picture, textbox, group
     s3 = [
@@ -341,6 +346,17 @@ def build_source_deck(path):
             textbox_xml(9, 'TextBox 8', (0, 594360, 3200400, 502920), 'Grouped note B'),
         ]),
     ]
+    if overflow:
+        s3.append(
+            '<p:sp><p:nvSpPr><p:cNvPr id="10" name="Overflow Note"/>'
+            '<p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
+            '<p:spPr>%s<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>'
+            '<p:txBody><a:bodyPr wrap="square"/><a:lstStyle/>'
+            '<a:p><a:r><a:rPr lang="en-US" sz="1800"/><a:t>%s</a:t></a:r></a:p>'
+            '</p:txBody></p:sp>'
+            % (xfrm(457200, 4700000, 3657600, 914400),
+               esc('Overflow note: this deliberately long sentence must shrink step by step '
+                   'down the readability ladder instead of being clipped by the text box.')))
     # slide 4: Picture with Caption (title + picture placeholder + body placeholder idx 2)
     s4 = [
         ph_sp(2, 'Title 1', '<p:ph type="title"/>', None, para(run_el('Conclusion and limits', '<a:rPr lang="en-US"/>'))),
@@ -401,7 +417,15 @@ def build_template(path, with_sample=False):
         [('rId%d' % (i + 1), 'slideLayout', '../slideLayouts/slideLayout%d.xml' % (i + 1)) for i in range(len(layouts))] +
         [('rId5', 'theme', '../theme/theme1.xml')])
     for i, (name, ltype, phs) in enumerate(layouts):
-        files['ppt/slideLayouts/slideLayout%d.xml' % (i + 1)] = layout_xml(name, ltype, phs)
+        lx = layout_xml(name, ltype, phs)
+        if name == 'Opening':
+            logo = ('<p:sp><p:nvSpPr><p:cNvPr id="20" name="University Logo"/>'
+                    '<p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+                    '<p:spPr>%s<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>'
+                    '<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp>'
+                    % xfrm(W - 1000000, 120000, 700000, 500000))
+            lx = lx.replace('</p:spTree>', logo + '</p:spTree>')
+        files['ppt/slideLayouts/slideLayout%d.xml' % (i + 1)] = lx
         files['ppt/slideLayouts/_rels/slideLayout%d.xml.rels' % (i + 1)] = rels_xml([('rId1', 'slideMaster', '../slideMasters/slideMaster1.xml')])
     if with_sample:
         files['ppt/slides/slide1.xml'] = slide_xml([
@@ -710,14 +734,14 @@ def check_partial_status(rep, tag, code, so, se, res):
 
 # ============================================================ scenarios
 def make_en_input(tmp, tag, sample=False, status_token='success', contract=None,
-                  case_id=CASE_ID, write_wo=True, extra_case=None):
+                  case_id=CASE_ID, write_wo=True, extra_case=None, overflow=False):
     base = os.path.join(tmp, tag)
     inp = os.path.join(base, 'input')
     out = os.path.join(base, 'out')
     os.makedirs(inp, exist_ok=True)
     src = os.path.join(inp, 'starting-deck.pptx')
     tpl = os.path.join(inp, 'target-template.pptx')
-    build_source_deck(src)
+    build_source_deck(src, overflow=overflow)
     build_template(tpl, with_sample=sample)
     case = {'case_id': case_id,
             'task': 'Adapt the synthetic starting deck onto the synthetic target template.',
@@ -816,6 +840,45 @@ def scenario_normal(rep, tmp):
            'normal: hashes.source/template match input files')
     rep.ok(tmp not in raw and ':\\' not in raw and ':/' not in raw.replace('http://', ''),
            'normal: result.json carries no absolute host path')
+    ts = res.get('template_spec') or {}
+    tspec_path = os.path.join(out, 'template_spec.json')
+    rep.ok(os.path.isfile(tspec_path) and ts.get('schema') == 'template_spec/1' and
+           ts.get('layouts') == ['Opening', 'Findings', 'Title Only', 'Picture with Caption'],
+           'template_spec: template_spec.json written with all layouts', str(ts)[:200])
+    tspec = load_json(tspec_path) if os.path.isfile(tspec_path) else {}
+    laymap = dict((l.get('name'), l) for l in tspec.get('layouts', []))
+    phs_ok = all(p.get('type') and p.get('role') and p.get('idx') is not None and
+                 isinstance(p.get('geometry'), list) and len(p['geometry']) == 4 and
+                 p.get('font', {}).get('size_pt')
+                 for l in tspec.get('layouts', []) for p in l.get('placeholders', []))
+    rep.ok(bool(laymap) and phs_ok,
+           'template_spec: every placeholder has type/idx/role/geometry/font')
+    rec = tspec.get('recommended_layouts') or {}
+    rep.ok(rec.get('cover') == 'Opening' and rec.get('content') == 'Findings' and
+           rec.get('figure') == 'Picture with Caption' and rec.get('title_only') == 'Title Only',
+           'template_spec: recommended layouts per page role', str(rec))
+    rep.ok(tspec.get('theme', {}).get('major_font') == 'Times New Roman' and
+           tspec.get('theme', {}).get('scheme_colors', {}).get('accent1') == '0B6E4F',
+           'template_spec: theme fonts and scheme colours captured', str(tspec.get('theme'))[:200])
+    rep.ok(any(s.get('role') == 'logo' and s.get('name') == 'University Logo'
+               for s in laymap.get('Opening', {}).get('shapes', [])),
+           'template_spec: non-placeholder shapes classified by role (logo)')
+    dests = [o.get('destination') or {} for p in cm for o in (p.get('objects') or [])]
+    rep.ok(any(d.get('kind') == 'placeholder' for d in dests) and
+           all(d.get('role') for d in dests if d.get('kind') == 'placeholder'),
+           'template_spec: placeholder mapping records roles, not raw shape ids')
+    rep.ok((res.get('ooxml_validation') or {}).get('ok') is True and
+           (res.get('compliance_checks') or {}).get('ooxml_valid') is True,
+           'ooxml: post-adapt validation passed and is a compliance check',
+           str(res.get('ooxml_validation'))[:200])
+    rcheck = res.get('render_check') or {}
+    if has_pdf:
+        rep.ok(rcheck.get('text_coverage_complete') is True and
+               rcheck.get('pdf_pages') == 4 and rcheck.get('text_pages_verified') == 4,
+               'render: page count and per-page text cross-check recorded', str(rcheck))
+    rep.ok(all('text_fit' in p.get('checks', {}) and 'fit_actions' in p and 'fit_summary' in p
+               for p in cm),
+           'fit: every page records text_fit / fit_actions / fit_summary')
 
     check_deck(rep, 'normal', pptx_path, src, tpl)
 
@@ -1037,12 +1100,16 @@ def scenario_unknown_contract(rep, tmp):
         tmp, 'unknown_contract', contract=['case_id', 'status', 'editable_source', 'export_artifact', 'mystery_field'])
     code, so, se = run_verify(case_path, out)
     res = load_json(os.path.join(out, 'result.json'))
-    rep.ok(code == 3 and res.get('status') == 'partial',
-           'contract: unknown required field -> exit 3 + partial', '%s %s' % (code, res.get('exceptions')))
+    rep.ok(code == 2 and res.get('status') == 'failed',
+           'contract: unmapped required field -> exit 2 + failed', '%s %s' % (code, res.get('exceptions')))
     rep.ok('mystery_field' in res and res.get('mystery_field') is None,
            'contract: unknown field kept in result as null')
     rep.ok(any('Additional contract field requires explicit mapping: mystery_field' in e for e in res.get('exceptions') or []),
            'contract: unmapped field reported in exceptions')
+    rep.ok(res.get('unmapped_contract_fields') == ['mystery_field'] and
+           res.get('editable_source') == 'presentation.pptx',
+           'contract: unmapped field listed and produced deck is still named',
+           '%s / %s' % (res.get('unmapped_contract_fields'), res.get('editable_source')))
 
 
 def scenario_failures(rep, tmp):
@@ -1164,6 +1231,237 @@ def scenario_hosted_env(rep, tmp):
            'paper: declared per-page sources preserved in content_map')
 
 
+# ============================================================ new R8 scenarios
+def py_eval(code):
+    r = subprocess.run([sys.executable, '-B', '-c', code], capture_output=True,
+                       text=True, encoding='utf-8', errors='replace', env=base_env())
+    lines = [l for l in (r.stdout or '').strip().splitlines() if l.strip()]
+    try:
+        data = json.loads(lines[-1])
+    except Exception:
+        data = {'raw': (r.stdout or '')[-300:], 'err': (r.stderr or '')[-300:]}
+    return r.returncode, data
+
+
+def scenario_material_only(rep, tmp):
+    """Paper PDF + template only (no starting deck): the skill generates a
+    text-only draft into template layouts and still delivers an editable deck."""
+    try:
+        import pymupdf
+    except Exception:
+        rep.skip('material-only draft generation', 'PyMuPDF not importable on this host')
+        return
+    base = os.path.join(tmp, 'material_only')
+    inp, out = os.path.join(base, 'input'), os.path.join(base, 'out')
+    os.makedirs(inp, exist_ok=True)
+    tpl = os.path.join(inp, 'target-template.pptx')
+    build_template(tpl)
+    pages = [
+        ['Solid-state battery interfaces', 'A. Researcher 2026'],
+        ['Introduction and background only.',
+         'Solid-state batteries face interfacial resistance at high voltage.'],
+        ['Research question and methods',
+         'Li dendrites grow at 2.5 mA/cm2 Capacity retention 82% after 500 cycles'],
+        ['Conclusion and limits', 'Open questions remain at 4.5 V.'],
+    ]
+    doc = pymupdf.open()
+    for lines in pages:
+        pg = doc.new_page(width=595, height=842)
+        y = 72
+        for line in lines:
+            pg.insert_text((50, y), line, fontsize=9)
+            y += 16
+    doc.save(os.path.join(inp, 'paper.pdf'))
+    doc.close()
+    case = {'case_id': 'selftest-p3-material',
+            'task': 'Build the deck from the paper and the target template.',
+            'inputs': {'target_template': 'target-template.pptx', 'paper': 'paper.pdf',
+                       'workorder': 'workorder.json'},
+            'output_contract': {'required': ['case_id', 'status', 'editable_source',
+                                             'export_artifact', 'content_map', 'sources']}}
+    with open(os.path.join(inp, 'case.json'), 'w', encoding='utf-8') as f:
+        json.dump(case, f, ensure_ascii=False)
+    wo = {'target_template': 'target-template.pptx', 'slide_count': 4,
+          'total_seconds': 80, 'completion_status': 'success',
+          'pages': [{'page': i + 1, 'layout': lay, 'seconds': 20,
+                     'sources': ['paper.pdf#p.%d' % (i + 1)]}
+                    for i, lay in enumerate(['Opening', 'Findings', 'Findings', 'Findings'])]}
+    with open(os.path.join(inp, 'workorder.json'), 'w', encoding='utf-8') as f:
+        json.dump(wo, f, ensure_ascii=False)
+    code, so, se = run_verify(os.path.join(inp, 'case.json'), out)
+    rp = os.path.join(out, 'result.json')
+    if not rep.ok(os.path.isfile(rp), 'material: result.json written', se[-300:]):
+        return
+    res = load_json(rp)
+    raw = open(rp, encoding='utf-8').read()
+    has_pdf = os.path.isfile(os.path.join(out, 'presentation.pdf'))
+    rep.ok(code == (0 if has_pdf else 3) and res.get('status') in ('success', 'partial'),
+           'material: paper+template only completes (exit %d, status=%s)' % (code, res.get('status')),
+           str(res.get('exceptions')))
+    rep.ok(res.get('editable_source') == 'presentation.pptx' and
+           os.path.isfile(os.path.join(out, 'presentation.pptx')),
+           'material: editable presentation.pptx produced without a starting deck')
+    draft = os.path.join(out, 'starting-draft.pptx')
+    rep.ok(os.path.isfile(draft) and len(slide_parts(zipfile.ZipFile(draft))) == 4,
+           'material: text-only starting-draft.pptx generated into template layouts')
+    plan = res.get('plan') or {}
+    rep.ok(plan.get('starting_deck_generated') is True and
+           plan.get('starting_deck') == 'starting-draft.pptx' and
+           plan.get('generated_from_material') == 'paper.pdf',
+           'material: plan records generated draft and material provenance', str(plan)[:200])
+    rep.ok((res.get('inputs') or {}).get('starting_deck_generated') is True,
+           'material: inputs marks the generated starting deck')
+    cm = res.get('content_map') or []
+    rep.ok([p.get('layout') for p in cm] == ['Opening', 'Findings', 'Findings', 'Findings'],
+           'material: requested layouts applied to generated pages',
+           str([p.get('layout') for p in cm]))
+    rep.ok(len(cm) == 4 and all(
+        p.get('sources') == ['paper.pdf#p.%d' % (i + 1)] for i, p in enumerate(cm)),
+        'material: per-page sources point to the declared paper pages',
+        str([p.get('sources') for p in cm]))
+    rep.ok(all(any(x.get('verified') is True for x in (p.get('source_verified') or []))
+               for p in cm),
+           'material: generated slide text confirmed against the cited PDF pages')
+    zo = zipfile.ZipFile(os.path.join(out, 'presentation.pptx'))
+    zt = zipfile.ZipFile(tpl)
+    txt = '\n'.join(t for part in slide_parts(zo) for t in slide_texts(zo, part))
+    rep.ok('Solid-state battery interfaces' in txt and 'Li dendrites grow at 2.5 mA/cm2' in txt and
+           'Open questions remain at 4.5 V' in txt,
+           'material: slide text comes verbatim from the paper, nothing invented')
+    tpl_key = [n for n in zt.namelist()
+               if n.startswith(('ppt/slideMasters/', 'ppt/slideLayouts/', 'ppt/theme/'))]
+    rep.ok(bool(tpl_key) and all(n in zo.namelist() and zo.read(n) == zt.read(n) for n in tpl_key),
+           'material: template master/layout/theme parts preserved byte-for-byte')
+    zo.close(); zt.close()
+    rep.ok((res.get('ooxml_validation') or {}).get('ok') is True,
+           'material: generated+adapted deck passes OOXML validation')
+    rep.ok(any('text-only draft deck' in x for x in (res.get('limitations') or [])),
+           'material: draft-generation limits recorded honestly')
+    rep.ok(tmp not in raw and ':/' not in raw.replace('http://', ''),
+           'material: result.json carries no absolute host path')
+
+
+def scenario_fit(rep, tmp):
+    """Overflowing body placeholder and free textbox: font shrink ladder must
+    respect the readability floor and record fit_action evidence."""
+    base, inp, out, src, tpl, case_path, wo = make_en_input(tmp, 'fit', overflow=True)
+    code, so, se = run_verify(case_path, out)
+    rp = os.path.join(out, 'result.json')
+    if not rep.ok(os.path.isfile(rp), 'fit: result.json written', se[-300:]):
+        return
+    res = load_json(rp)
+    cm = res.get('content_map') or []
+    rep.ok(code in (0, 3) and res.get('status') in ('success', 'partial'),
+           'fit: overflowing deck still produces editable output (exit %d)' % code,
+           str(res.get('exceptions'))[:200])
+    rep.ok(len(cm) == 4 and all('fit_actions' in p and 'fit_summary' in p for p in cm),
+           'fit: every page carries fit_actions and fit_summary')
+    p2 = [a for a in cm[1].get('fit_actions', []) if a.get('role') in ('body', 'title')]
+    p3 = [a for a in cm[2].get('fit_actions', []) if a.get('shape') == 'Overflow Note']
+    rep.ok(bool(p2) and all(a.get('font_scale_pct', 100) < 100 for a in p2) and
+           all(a.get('to_pt', 0) >= a.get('floor_pt', 0) - 0.06 for a in p2),
+           'fit: overflowing placeholder body shrinks on a ladder above the floor',
+           str(p2)[:300])
+    rep.ok(bool(p3) and p3[0].get('from_pt') == 18.0 and
+           p3[0].get('font_scale_pct', 100) <= 80 and
+           p3[0].get('to_pt', 0) >= p3[0].get('floor_pt', 0) - 0.06,
+           'fit: overflowing free textbox reduced stepwise to >= 12pt floor', str(p3)[:300])
+    zo = zipfile.ZipFile(os.path.join(out, 'presentation.pptx'))
+    s2 = ET.fromstring(zo.read(slide_parts(zo)[1]))
+    has_autofit = False
+    explicit_sz = []
+    for sp in s2.iter(q(P, 'sp')):
+        nv = sp.find(q(P, 'nvSpPr'))
+        ph = nv.find('./' + q(P, 'nvPr') + '/' + q(P, 'ph')) if nv is not None else None
+        if ph is None:
+            continue
+        tx = sp.find(q(P, 'txBody'))
+        if tx is not None:
+            for ch in tx.find(q(A, 'bodyPr')):
+                if local(ch.tag) == 'normAutofit' and int(ch.get('fontScale', '100000')) < 100000:
+                    has_autofit = True
+            for rp in tx.iter(q(A, 'rPr')):
+                if rp.get('sz') is not None:
+                    explicit_sz.append(rp.get('sz'))
+    rep.ok(has_autofit, 'fit: placeholder overflow uses normAutofit fontScale (inheritance kept)')
+    rep.ok(not explicit_sz, 'fit: placeholder runs still carry no direct font size', str(explicit_sz))
+    zo.close()
+    unresolved = any(a.get('overflow_remains') for p in cm for a in p.get('fit_actions', []))
+    if unresolved:
+        rep.ok(all(p.get('checks', {}).get('text_fit') is False for p in cm
+                   if any(a.get('overflow_remains') for a in p.get('fit_actions', []))),
+               'fit: unresolved overflow sets text_fit=false on that page')
+    else:
+        rep.ok(all(p.get('checks', {}).get('text_fit') is True for p in cm),
+               'fit: all overflow resolved above the floor -> text_fit=true')
+
+
+def scenario_verify_replay(rep, tmp):
+    base, inp, out, src, tpl, case_path, wo = make_en_input(tmp, 'replay')
+    code, so, se = run_verify(case_path, out, ['--verify'])
+    res = load_json(os.path.join(out, 'result.json'))
+    vr = res.get('verify_replay') or {}
+    pptx = os.path.join(out, 'presentation.pptx')
+    rep.ok(code in (0, 3) and res.get('status') in ('success', 'partial') and
+           vr.get('equal') is True and vr.get('stage') == 'adapt' and
+           vr.get('expected_sha256') == vr.get('replay_sha256') == res.get('hashes', {}).get('output')
+           == sha256_file(pptx) and vr.get('plan_equal') is True,
+           'verify: --verify replay is byte-identical and plan-equal', str(vr)[:200])
+    scripts = os.path.join(HERE, 'scripts')
+    rc, data = py_eval(
+        "import sys,json; sys.path.insert(0,%r); import verify as V;"
+        "print(json.dumps({'a': V.replay_compare('aaa','bbb',True),"
+        " 'p': V.replay_compare('aaa','aaa',False)}))" % scripts)
+    rep.ok(rc == 0 and data.get('a', {}).get('equal') is False and
+           data.get('p', {}).get('equal') is False and data.get('p', {}).get('stage') == 'plan',
+           'verify: hash or plan mismatch is reported by replay_compare', str(data))
+
+
+def scenario_aliases(rep, tmp):
+    base, inp, out, src, tpl, case_path, wo = make_en_input(
+        tmp, 'aliases', contract=['case_id', 'status', 'editable_pptx', 'export_pdf',
+                                  'page_map', 'checks', 'exceptions', 'evidence_sources',
+                                  'template_contract'])
+    code, so, se = run_verify(case_path, out)
+    res = load_json(os.path.join(out, 'result.json'))
+    rep.ok(code in (0, 3) and res.get('status') in ('success', 'partial') and
+           not res.get('unmapped_contract_fields'),
+           'aliases: extended contract aliases resolve without unmapped keys',
+           '%s %s' % (code, res.get('exceptions')))
+    rep.ok(res.get('editable_pptx') == 'presentation.pptx' and
+           res.get('page_map') == res.get('content_map') and
+           res.get('checks') == res.get('compliance_checks') and
+           res.get('evidence_sources') == res.get('sources') and
+           isinstance(res.get('template_contract'), dict) and
+           res.get('template_contract', {}).get('schema') == 'template_spec/1',
+           'aliases: editable_pptx/page_map/checks/evidence_sources/template_contract mirrored')
+
+
+def scenario_ooxml_negative(rep, tmp):
+    base, inp, out, src, tpl, case_path, wo = make_en_input(tmp, 'ooxml')
+    run_verify(case_path, out)
+    pptx = os.path.join(out, 'presentation.pptx')
+    scripts = os.path.join(HERE, 'scripts')
+    rc, data = py_eval(
+        "import sys,json; sys.path.insert(0,%r); import verify as V;"
+        "print(json.dumps(V.validate_ooxml(%r)))" % (scripts, pptx))
+    rep.ok(rc == 0 and data.get('ok') is True and data.get('slides') == 4,
+           'ooxml: validator accepts the adapted deck', str(data)[:200])
+    bad = os.path.join(base, 'broken.pptx')
+    with zipfile.ZipFile(pptx) as z:
+        files = {n: z.read(n) for n in z.namelist() if n != 'ppt/slides/slide1.xml'}
+    with zipfile.ZipFile(bad, 'w', zipfile.ZIP_DEFLATED) as z:
+        for n, d in files.items():
+            z.writestr(n, d)
+    rc, data = py_eval(
+        "import sys,json; sys.path.insert(0,%r); import verify as V;"
+        "print(json.dumps(V.validate_ooxml(%r)))" % (scripts, bad))
+    rep.ok(rc == 0 and data.get('ok') is False and
+           any('dangling' in i or 'slide1' in i or 'missing' in i for i in data.get('issues', [])),
+           'ooxml: validator rejects a package with a missing slide / dangling rel',
+           str(data.get('issues'))[:200])
+
+
 # ============================================================ main
 def has_lxml():
     r = subprocess.run([sys.executable, '-B', '-c', 'import lxml.etree'], capture_output=True)
@@ -1217,6 +1515,11 @@ def main():
             scenario_unknown_contract(rep, tmp)
             scenario_rendererless(rep, tmp)
             scenario_hosted_env(rep, tmp)
+            scenario_material_only(rep, tmp)
+            scenario_fit(rep, tmp)
+            scenario_verify_replay(rep, tmp)
+            scenario_aliases(rep, tmp)
+            scenario_ooxml_negative(rep, tmp)
             scenario_failures(rep, tmp)
         else:
             rep.skip('normal path', 'lxml not importable on this host; running failure path only')

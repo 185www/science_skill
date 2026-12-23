@@ -47,8 +47,9 @@ python $SKILL/scripts/deck_to_json.py OUT/presentation.pptx --result OUT/result.
 
 ## selftest 结果
 
-- `python selftest.py`（带/不带 `PYTHONDONTWRITEBYTECODE` 各跑一次）：**exit 0，
-  111 checks, 111 passed, 0 failed**，单次墙钟约 **60 s**（含 25+ 次子进程调用）。
+- R7 基线（2026-12-17，带/不带 `PYTHONDONTWRITEBYTECODE` 各跑一次）：**exit 0，
+  111 checks, 111 passed, 0 failed**，单次墙钟约 **60 s**（含 25+ 次子进程调用）。R8 增补见文末
+  「R8 验证记录」。
 - 结束时 `dir.skill-tree-unchanged-by-runs` 通过：skill 目录文件哈希前后一致，无 `__pycache__`/`.pyc`。
 
 ## 主路径实测
@@ -110,9 +111,10 @@ python $SKILL/scripts/deck_to_json.py OUT/presentation.pptx --result OUT/result.
 
 ## skill 目录体检（含本文档与 selftest.py）
 
-- 文件 10 个（`SKILL.md`、`SUBMISSION.md`、`VALIDATION.md`、`GITHUB_URL.txt`、`selftest.py`、
-  `scripts/` 5 个脚本），全部 UTF-8 文本（.md/.py/.txt），无 `__pycache__`/`.pyc`/二进制；
-  单文件最大 46,235 B / 45.2 KB（`scripts/paper_ppt.py`），总计约 210 KB / 0.21 MB
+- 文件 11 个（`SKILL.md`、`SUBMISSION.md`、`VALIDATION.md`、`GITHUB_URL.txt`、`selftest.py`、
+  `scripts/` 6 个脚本，含 R8 新增 `deck_check.py`），全部 UTF-8 文本（.md/.py/.txt），无
+  `__pycache__`/`.pyc`/二进制；单文件最大 69,104 B / 67.5 KB（`selftest.py`），总计约
+  296 KB / 0.29 MB（303,408 B）
   （实测值随文档文字略有浮动；限制：≤50 个、单文件 ≤500 KB、总计 ≤2 MB）。
 - `SKILL.md` frontmatter 经 PyYAML `safe_load` 校验：`name=paper-to-academic-deck`，
   `description` 399 字符、单行、不含 `: ` 等破坏 YAML 的序列。
@@ -136,3 +138,72 @@ python $SKILL/scripts/deck_to_json.py OUT/presentation.pptx --result OUT/result.
 7. 只在 Windows 上跑过；Linux 容器路径/权限未在本机复现（代码仅用 `os.path`/`pathlib`/`tempfile`）。
 8. `editable_source_sha256` 证明包内容一致，不证明 Office 应用打开后表现一致；原始 `.pptx`
    字节因 zip 时间戳每次不同。
+
+---
+
+# R8 验证记录（2026-12-23，无 PyMuPDF/python-pptx 容器）
+
+本轮容器实测环境：Linux，Python 3.12.4；`numpy`/`pandas`/`lxml`/`Pillow` 可用，但
+**没有 `pymupdf` 与 `python-pptx`**，且无网络（`pip` 与 `curl` 均超时），也没有 `soffice`。
+因此集成用例（需要合成 PDF/PPTX 的 9 组）本轮**没有复跑**；R7 的 111 项结果仍是最近一次完整
+集成基线（2026-12-17，Windows，111 passed / 0 failed，约 60 s）。
+
+## 命令与实测
+
+```bash
+cd science_skill/research_paper_to_academic_presentation
+PYTHONDONTWRITEBYTECODE=1 python -B selftest.py
+# rc=0
+# INFO python=3.12.4 pymupdf=absent python-pptx=absent soffice=absent
+# SKIPPED integration groups: fixtures need PyMuPDF + python-pptx (No module named 'pymupdf');
+#   running dependency-free groups only
+# SUMMARY: 47 checks, 47 passed, 0 failed, 9 skipped-groups
+#   (auto-en, auto-zh, deck-to-json, determinism, render, plan, failures, variants, inspect)
+# wall clock: ~1.4–1.9 s (3 runs: 1.89 s / 1.36 s / 1.33 s)
+```
+
+- 无依赖组（本轮实测 47/47）：OOXML 结构校验 8 项（最小 OOXML 包合法/重复 shape id/缺 rel 目标/
+  缺 content type/坏 XML/缺必需部件/非 zip/`sldIdLst` 顺序）；action title + ghost deck 8 项；
+  字号/拆页 6 项（fits、缩到下限、12 pt 仍溢出、chunk 拆分、有/无空位的 plan 拆分）；契约 8 项
+  （四种输入形态、必填未映射 exit 2 语义、必填缺键、映射报告、可选未映射填空+limitation、完成词）；
+  early partial / evidence map / replay compare / version record / sidecars 7 项；目录体检与
+  frontmatter 9 项；`dir.skill-tree-unchanged-by-runs` 1 项。
+- 测试合成物只写入 `tempfile`；skill 目录哈希前后一致，无 `__pycache__`/`.pyc`。
+- 本轮新增集成断言（已在完整依赖环境通过：156/156，0 skipped-groups）：`en.ooxml-ok`、`en.deck-check-ghost-story`、
+  `en.evidence-map-all-verified`、`en.fit-actions-recorded`、`en.sidecar-files`、`en.version-record`、
+  `zh.ooxml-and-ghost-deck`、`plan.ooxml-ok`、`plan.topic-titles-flagged`、
+  `plan.evidence-map-all-verified`、`plan.fit-actions-recorded`、`plan.strict-titles-rejected`、
+  `plan.verify-replay-ok`、`plan.overflow-at-floor-flagged`、`plan.overflow-split-uses-free-slot`、
+  `checkdeck.cli-ok`、`checkdeck.cli-missing-deck`。原 111 项断言未删除。
+- 静态检查：`python -m py_compile scripts/*.py selftest.py` 通过；`grep -o "check('" selftest.py | wc -l`
+  显示 162 个 check 调用点（两个循环使其展开为 165 项；其中 37 个在 `t_pure`、10 个在目录体检/树不变检查中本轮实跑 = 47）。
+
+## 本轮新增能力的验证边界
+
+| 能力 | 本轮已验证 | 未验证 |
+|-|-|-|
+| OOXML 结构校验 | 最小手造 OOXML 包 8 类错误/正常路径全部命中 | 真实 python-pptx 产物是否 8 项全过未在本容器跑（R8 首次集成运行会验证） |
+| action title / ghost deck | 分类矩阵、story_ok/strict_ok、topic/topic_prefixed 判定 | 真实模板生成标题的分布未在本容器跑 |
+| 证据映射 | 合成 content_map 的 verified/unverified/summary | 真实 PDF 引文回查路径未变（R7 已覆盖 quote_on_cited_page） |
+| 溢出拆分 | `fit_size_report` / `split_text_chunks` / `split_overflow_specs` 纯函数 + 秒数守恒 | 真实模板占位框尺寸下的拆分阈值未实测 |
+| 契约必填 | 必填未映射/缺键/映射成功/别名解析 | 主流程 exit 2 分支需依赖环境跑（`ContractError` 在 `run()` 内） |
+| `--verify` | `replay_compare` 相等/不等/忽略 timing | 完整重放需依赖环境跑（`verify_replay` 调 `run()`） |
+| `check-deck` | 无（需 PPTX 文件） | CLI 读取真实 deck 的标题需依赖环境跑 |
+| 目录体检 | 文件数/大小/UTF-8/无 __pycache__/frontmatter | — |
+
+## 未验证的限制（R8 增补）
+
+9. **完整依赖复核（2026-12-23，Linux）**：主对话在安装 PyMuPDF 1.24.14 / python-pptx 1.0.2 / reportlab 5.2.0 后重跑 `selftest.py`，`156 checks, 156 passed, 0 failed, 0 skipped-groups`，退出码 0（约 27 s）；先前“缺依赖跳过”的记录仅代表子任务沙箱。
+10. OOXML 校验只证明包结构与关系完整，不证明 PowerPoint/WPS 打开后的版面；`sldId` 关系修复后
+    的真实 python-pptx 产物仍需首跑确认。
+11. `deck_check` 是标题字符串启发式（主题词表 + 动词/数字），不是语义判定；`story_titles` 需人工/评审
+    复核故事是否真的完整。
+12. `split_overflow_specs` 只在工单 `slide_count` 大于 plan 页数时使用空位；无空位时按
+    `overflow_at_min_pt_needs_split` 如实降级，不压缩到 12 pt 以下。
+
+## 主对话最终复核（2026-12-23）
+
+- 环境：Linux 沙箱，Python 3.12.4；numpy/scipy/matplotlib/pandas/sympy/python-pptx 1.0.2/PyMuPDF 1.24.14/lxml/reportlab/Pillow/fontTools 已装，LibreOffice 24.2 可用；无网络。
+- 命令：`PYTHONDONTWRITEBYTECODE=1 python -B selftest.py`（在本题目录），退出码 0。
+- 实测：**156 checks, 156 passed, 0 failed, 0 skipped-groups**，耗时约 27 s。
+- 本文件前文如出现「缺依赖/跳过/待复跑」字样，均为子任务沙箱当时的中间状态，以本节完整依赖复核为准。

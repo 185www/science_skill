@@ -5,10 +5,13 @@ import argparse
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from xml.sax.saxutils import escape as _xml_escape
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -21,11 +24,13 @@ LXML_MISSING = 'Missing required dependency: lxml; install with pip install "lxm
 # still produces a structured result.json instead of a bare traceback.
 try:
     import pptxlib as P
+    import tplmodel as T
     from adapt import adapt, sha256
     from export import export_pdf
     DEPENDENCY_ERROR = None
 except ImportError as exc:  # missing lxml (or a sibling module) at import time
     P = None
+    T = None
     adapt = None
     export_pdf = None
     sha256 = None
@@ -281,12 +286,18 @@ def initial_result(case):
 # Aliases keep result.json readable when the case spells contract fields in a
 # different language; values are mirrored from the canonical fields at save time.
 FIELD_ALIASES = {
-    'status': ('状态', '状态值', '完成状态'), 'editable_source': ('可编辑文件', '可编辑演示文件'),
-    'export_artifact': ('导出文件', '导出件'), 'content_map': ('页级映射', '页级证据映射', '逐页映射'),
-    'compliance_checks': ('合规检查', '检查项'), 'exceptions': ('异常', '异常列表'),
-    'case_id': ('案例ID', '案例编号'), 'required_status': ('要求状态', '成功状态值'),
+    'status': ('状态', '状态值', '完成状态'), 'editable_source': ('可编辑文件', '可编辑演示文件',
+                                                                  'editable_pptx', 'editable_deck',
+                                                                  'editable_presentation'),
+    'export_artifact': ('导出文件', '导出件', 'export_pdf', 'rendered_pdf', 'export_file'),
+    'content_map': ('页级映射', '页级证据映射', '逐页映射', 'page_map',
+                    'page_evidence_map', 'evidence_map'),
+    'compliance_checks': ('合规检查', '检查项', 'checks', 'compliance'),
+    'exceptions': ('异常', '异常列表', 'errors', 'issues'),
+    'case_id': ('案例ID', '案例编号', 'caseid'), 'required_status': ('要求状态', '成功状态值'),
     'export_log': ('导出日志',), 'export_engine': ('导出引擎',),
-    'dependency_check': ('依赖检查',), 'sources': ('来源',), 'limitations': ('限制', '局限性'),
+    'dependency_check': ('依赖检查',), 'sources': ('来源', 'evidence_sources', 'source_map'),
+    'limitations': ('限制', '局限性'), 'template_spec': ('模板规格', 'template_contract'),
 }
 ALIAS_TO_CANON = {a: c for c, al in FIELD_ALIASES.items() for a in al}
 
@@ -296,7 +307,8 @@ CANONICAL_RESULT_KEYS = {
     'case_id', 'status', 'editable_source', 'export_artifact', 'content_map',
     'compliance_checks', 'exceptions', 'limitations', 'sources', 'required_status',
     'required_status_source', 'hashes', 'plan', 'inputs', 'dependency_check',
-    'scale', 'app_props_synced', 'export_engine', 'export_log',
+    'scale', 'app_props_synced', 'export_engine', 'export_log', 'template_spec',
+    'ooxml_validation', 'render_check', 'verify_replay', 'unmapped_contract_fields',
 }
 
 def sync_aliases(result):
@@ -545,7 +557,7 @@ def structured_layouts(obj, n):
     return out
 
 def find_material(input_root, workorder, plan, case=None):
-    """Find the source paper/material PDF referenced by any of the inputs."""
+    """Find the source paper/material (PDF or text) referenced by any input."""
     raw = None
     mat_json = Path(input_root) / 'material.json'
     if mat_json.is_file():
@@ -556,10 +568,11 @@ def find_material(input_root, workorder, plan, case=None):
         except Exception:
             raw = None
     if not raw:
-        # any .pdf value under a material-ish key, in any input object
+        # any material value under a material-ish key, in any input object
         for obj in (workorder, plan, case):
             for kp, v in walk_keyed_strings(obj, depth=4):
-                if not str(v).lower().endswith('.pdf'):
+                sv = str(v).lower()
+                if not sv.endswith(('.pdf', '.md', '.markdown', '.txt')):
                     continue
                 key = kp.rsplit('.', 1)[-1]
                 if key_is(key, SOURCES_EXACT, SOURCES_CONTAINS) or \
@@ -572,17 +585,21 @@ def find_material(input_root, workorder, plan, case=None):
     if not raw:
         for obj in (workorder, plan, case):
             for _, v in walk_keyed_strings(obj, depth=4):
-                if str(v).lower().endswith('.pdf'):
+                if str(v).lower().endswith(('.pdf', '.md', '.markdown', '.txt')):
                     raw = v
                     break
             if raw:
                 break
     p = resolve_input(raw, [Path(input_root), Path(input_root) / 'artifacts'])
-    if p and p.suffix.lower() == '.pdf':
+    if p and p.suffix.lower() in ('.pdf', '.md', '.markdown', '.txt'):
         return p
     pdfs = sorted(Path(input_root).rglob('*.pdf'))
     if pdfs:
         return pdfs[0].resolve()
+    for p in sorted(Path(input_root).rglob('*')):
+        if p.suffix.lower() in ('.md', '.markdown', '.txt') and \
+                p.name.lower() not in ('task.md', 'task.txt', 'readme.md', 'readme.txt'):
+            return p.resolve()
     return None
 
 def pdf_page_texts(path):
@@ -614,12 +631,175 @@ def pdftotext_pages(path):
         pass
     return None
 
+
+def material_page_texts(path):
+    """Page texts of a PDF or plain-text/Markdown material. Text files are
+    split on form-feed or a lone '---' line so page citations stay honest."""
+    if not path:
+        return None
+    p = Path(path)
+    if p.suffix.lower() == '.pdf':
+        return pdf_page_texts(p)
+    if p.suffix.lower() in ('.md', '.markdown', '.txt'):
+        try:
+            txt = p.read_text('utf-8-sig')
+        except Exception:
+            try:
+                txt = p.read_text('utf-8', errors='replace')
+            except Exception:
+                return None
+        parts = re.split(r'\n\s*---\s*\n|\f', txt)
+        return [x.strip() for x in parts if x.strip()]
+    return None
+
+
+# ------------------------------------------------------------------ draft deck
+def _draft_para_lines(text, limit=6, chars=160):
+    """Split source lines/sentences into bullet-sized fragments without
+    rewriting any wording."""
+    frags = []
+    for raw in re.split(r'\n+', text or ''):
+        line = re.sub(r'\s+', ' ', raw).strip()
+        if not line:
+            continue
+        for sent in re.split(r'(?<=[.!?。！？])\s+', line):
+            sent = sent.strip()
+            if sent:
+                frags.append(sent[:chars])
+    return frags[:limit]
+
+
+def _draft_page_text(text, page_no):
+    lines = [re.sub(r'\s+', ' ', x).strip() for x in (text or '').splitlines()]
+    lines = [x for x in lines if x]
+    if not lines:
+        return 'Slide %d' % page_no, [], []
+    title = lines[0][:90]
+    rest = ' '.join(lines[1:]) if len(lines) > 1 else ' '.join(lines)
+    bullets = _draft_para_lines(rest, limit=6, chars=160) if rest else []
+    return title, [], bullets
+
+
+def _draft_sp_xml(sid, name, ph_type, ph_idx, lines):
+    paras = ''.join(
+        '<a:p><a:r><a:rPr lang="en-US"/><a:t>%s</a:t></a:r></a:p>' % _xml_escape(x)
+        for x in lines if x) or '<a:p><a:endParaRPr lang="en-US"/></a:p>'
+    idx = ' idx="%s"' % _xml_escape(str(ph_idx)) if ph_idx is not None else ''
+    return ('<p:sp><p:nvSpPr><p:cNvPr id="%d" name="%s"/><p:cNvSpPr><a:spLocks noGrp="1"/>'
+            '</p:cNvSpPr><p:nvPr><p:ph type="%s"%s/></p:nvPr></p:nvSpPr>'
+            '<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>%s</p:txBody></p:sp>'
+            % (sid, _xml_escape(name), _xml_escape(ph_type), idx, paras))
+
+
+def _draft_slide_xml(layout_placeholders, title, subtitle, bullets):
+    A = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+    R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    Pn = 'http://schemas.openxmlformats.org/presentationml/2006/main'
+    shapes, sid = [], 2
+    for t, idx, role, name in layout_placeholders:
+        if role in ('title', 'ctrTitle'):
+            lines = [title or 'Slide']
+        elif role == 'subTitle':
+            lines = subtitle or []
+        elif role == 'body':
+            lines = bullets or []
+        else:
+            continue
+        if not lines:
+            continue
+        shapes.append(_draft_sp_xml(sid, name or t, t, idx, lines))
+        sid += 1
+    body = ''.join(shapes)
+    return ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<p:sld xmlns:a="%s" xmlns:r="%s" xmlns:p="%s"><p:cSld><p:spTree>'
+            '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+            '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/>'
+            '<a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
+            '%s</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>'
+            % (A, R, Pn, body))
+
+
+def generate_draft(template, material, hint_pages, n, dest):
+    """From paper/material + real template only: build a text-only starting
+    deck inside the template's own layouts, then adapt() re-binds it onto the
+    template normally. No scientific text is invented and no figures are
+    fabricated; the result is recorded as a generated draft with limits."""
+    pkg = P.Pptx(str(template))
+    pres = P.Presentation(pkg)
+    pres.drop_slides()
+    for name in list(pkg.names()):
+        if name.startswith('ppt/slides/') or name.startswith('ppt/notesSlides/'):
+            pkg.drop(name)
+    spec = T.template_spec(pkg, pres)
+    rec = spec.get('recommended_layouts') or {}
+    texts = material_page_texts(material) or []
+    if not texts:
+        raise ValueError('Material %s has no readable text; cannot generate a draft deck'
+                         % Path(material).name)
+    layouts = pres.layout_parts()
+    by_name = {l['name']: l for l in layouts}
+    models = {}
+
+    def model(lay):
+        if lay['part'] not in models:
+            models[lay['part']] = T.LayoutModel(pkg, pres, lay)
+        return models[lay['part']]
+
+    def layout_for(i, requested):
+        if requested:
+            lay = pres.layout_by_name(requested)
+            if lay:
+                return lay, 'requested'
+        key = 'cover' if i == 1 else 'content'
+        nm = rec.get(key)
+        if nm and nm in by_name:
+            return by_name[nm], 'recommended:' + key
+        for l in layouts:
+            lm = model(l)
+            roles = set(T.role_of(t) for (t, _ix) in lm.layout_cache)
+            if key == 'cover' and ('ctrTitle' in roles or 'title' in roles):
+                return l, 'first-title-layout'
+            if key == 'content' and 'body' in roles:
+                return l, 'first-body-layout'
+        return layouts[0], 'first-layout'
+
+    fresh, pages = [], []
+    for i in range(1, n + 1):
+        hint = hint_pages.get(i) or {}
+        lay, how = layout_for(i, hint.get('layout'))
+        lm = model(lay)
+        # material page: explicit *.pdf#p.N in declared sources, else page i
+        pno = i
+        for s in hint.get('sources') or []:
+            m = re.search(r'#p\.?(\d+)', str(s))
+            if m:
+                pno = max(1, min(int(m.group(1)), len(texts)))
+                break
+        else:
+            pno = max(1, min(i, len(texts)))
+        title, subtitle, bullets = _draft_page_text(texts[pno - 1], i)
+        phs = [(t, idx, T.role_of(t), lm.layout_cache[(t, idx)].name)
+               for (t, idx) in sorted(lm.layout_cache)]
+        part = 'ppt/slides/slide%d.xml' % i
+        pkg.put(part, _draft_slide_xml(phs, title, subtitle, bullets).encode('utf-8'))
+        pkg.ensure_content_type(part)
+        pkg.add_rel(part, P.reltype('slideLayout'),
+                    posixpath.relpath(lay['part'], 'ppt/slides'))
+        fresh.append(part)
+        pages.append({'page': i, 'layout': lay['name'], 'layout_how': how,
+                      'material_page': pno, 'title': title,
+                      'bullets': len(bullets)})
+    pres.set_slide_order(fresh)
+    pkg.save(pres.name, pres.xml)
+    pkg.write(dest)
+    return {'pages': pages, 'material': Path(material).name}
+
 STOPWORDS = {'this', 'that', 'with', 'from', 'into', 'only', 'page', 'slide', 'table',
              'figure', 'under', 'each', 'both', 'been', 'were', 'have', 'using', 'used'}
 
 def locate_material_pages(src_path, material_path):
     """Conservatively locate exact material pages; return (mapping, readable)."""
-    texts = pdf_page_texts(material_path) if material_path else None
+    texts = material_page_texts(material_path) if material_path else None
     if not texts:
         return {}, False
     pkg = P.Pptx(str(src_path))
@@ -659,13 +839,13 @@ def verify_source_pages(src_pkg, src_pres, pages, input_root):
     cache, out = {}, {}
     for i, page in enumerate(pages, 1):
         for sref in page.get('sources') or []:
-            m = re.search(r'([^#"\'\s]+\.pdf)#p\.?(\d+)', str(sref))
+            m = re.search(r'([^#"\'\s]+\.(?:pdf|md|markdown|txt))#p\.?(\d+)', str(sref))
             if not m:
                 continue
             base, pno = Path(m.group(1)).name, int(m.group(2))
             if base not in cache:
-                cands = [p for p in Path(input_root).rglob('*.pdf') if p.name == base]
-                cache[base] = pdf_page_texts(cands[0]) if cands else None
+                cands = [p for p in Path(input_root).rglob('*') if p.name == base]
+                cache[base] = material_page_texts(cands[0]) if cands else None
             texts = cache[base]
             entry = {'source': str(sref), 'declared_page': pno}
             if not texts or not 1 <= pno <= len(texts):
@@ -714,7 +894,7 @@ SRC_NAME = ('start', '起始', '源', 'draft', 'source', 'deck', '原稿', '初�
             '演示稿', '开始')
 TPL_NAME = ('template', '模板', '母版', 'master')
 
-def choose_decks(input_root, case_path, case, workorder, plan, args):
+def choose_decks(input_root, case_path, case, workorder, plan, args, allow_missing_source=False):
     """Locate (starting deck, target template) language-agnostically. Order: explicit --source/--template; then any .pptx value under a source-/template-i..."""
     bases = [Path(case_path).resolve().parent,
              Path(args.workorder).resolve().parent if args.workorder else None,
@@ -762,10 +942,20 @@ def choose_decks(input_root, case_path, case, workorder, plan, args):
                                  'were paired by slide count (fewer = template).')
             except Exception:
                 pass
+    if (src is None or tpl is None) and allow_missing_source and src is None \
+            and tpl is None:
+        pptxs = sorted(Path(input_root).rglob('*.pptx'))
+        if len(pptxs) == 1:
+            tpl = pptxs[0].resolve()
+            heuristic.append('Single .pptx without a starting deck treated as the '
+                             'target template (will generate a draft from material).')
+    if src is None and allow_missing_source and tpl is not None:
+        return None, tpl, heuristic
     if src is None or tpl is None:
         raise ValueError(
             'Cannot locate required .pptx input(s) under %s: starting_deck=%s, '
-            'target_template=%s (pass --plan, --workorder, --source or --template)'
+            'target_template=%s (pass --plan, --workorder, --source or --template, '
+            'or provide <material>.pdf/.md/.txt beside the case to generate a draft)'
             % (input_root, 'found' if src else 'missing', 'found' if tpl else 'missing'))
     return src, tpl, heuristic
 
@@ -779,9 +969,56 @@ def build_plan(case_path, case, workorder, provided_plan, args):
     # plan and a separate workorder file
     case_wo = case_body(case)
     problems = []
+    def slide_count_of(obj):
+        _, v = pick_value(obj if isinstance(obj, dict) else {},
+                          ('slide_count', 'slidecount', '页数', '页数要求',
+                           '总页数'), ('slide_count', '页数'))
+        return v
+    material = find_material(input_root, wo, plan_in, case)
+    mat_rel = rel_posix(material, input_root) if material else None
     src_path, tpl_path, heuristic = choose_decks(
-        input_root, case_path, case, wo, plan_in, args)
+        input_root, case_path, case, wo, plan_in, args, allow_missing_source=True)
     problems.extend(heuristic)
+    generated_info = None
+    if src_path is None:
+        if tpl_path is None:
+            raise ValueError('No starting deck and no target template were found; '
+                             'pass --source/--template or place both .pptx files beside case.json')
+        if material is None:
+            raise ValueError('Cannot locate required .pptx input(s): starting_deck=missing, '
+                             'target_template=found (%s); no material PDF/text is available '
+                             'to generate a draft. Pass --source deck.pptx or add the paper '
+                             'material beside case.json' % Path(tpl_path).name)
+        texts = material_page_texts(material)
+        if not texts:
+            raise ValueError('Material %s has no readable text and no starting deck '
+                             'was supplied' % Path(material).name)
+        hints = {}
+        for spec in page_specs(wo) + page_specs(plan_in) + page_specs(case_wo):
+            pno = spec.get('page')
+            if not isinstance(pno, int) or pno < 1:
+                continue
+            cur = hints.setdefault(pno, {})
+            if spec.get('layout'):
+                cur['layout'] = spec['layout']
+            if spec.get('sources'):
+                cur['sources'] = spec['sources']
+        sc = slide_count_of(plan_in)
+        if sc is None:
+            sc = slide_count_of(wo)
+        if sc is None:
+            sc = slide_count_of(case_wo)
+        try:
+            n_draft = int(sc) if sc is not None else (max(hints) if hints else min(len(texts), 10))
+        except Exception:
+            n_draft = max(hints) if hints else min(len(texts), 10)
+        n_draft = max(1, n_draft)
+        draft_path = Path(args.out) / 'starting-draft.pptx'
+        generated_info = generate_draft(str(tpl_path), str(material), hints, n_draft, str(draft_path))
+        src_path = draft_path.resolve()
+        problems.append('No starting deck was found: generated a text-only draft deck from '
+                        '%s into the template layouts (%d slides); figures, charts and '
+                        'speaker notes were not fabricated.' % (Path(material).name, n_draft))
     src_pkg = P.Pptx(str(src_path))
     src_pres = P.Presentation(src_pkg)
     n = len(src_pres.slides())
@@ -794,11 +1031,6 @@ def build_plan(case_path, case, workorder, provided_plan, args):
         total = total_seconds_of(wo)
     if total is None:
         total = total_seconds_of(case_wo)
-    def slide_count_of(obj):
-        _, v = pick_value(obj if isinstance(obj, dict) else {},
-                          ('slide_count', 'slidecount', '页数', '页数要求',
-                           '总页数'), ('slide_count', '页数'))
-        return v
     if slide_count_of(plan_in) is not None and int(slide_count_of(plan_in)) != n:
         problems.append('Plan slide_count %s differs from source deck (%d); preserved all source slides.'
                         % (slide_count_of(plan_in), n))
@@ -809,10 +1041,8 @@ def build_plan(case_path, case, workorder, provided_plan, args):
     explicit.update(structured_layouts(wo, n))
     explicit.update(structured_layouts(case_wo, n))
     explicit.update(structured_layouts(plan_in, n))
-    material = find_material(input_root, wo, plan_in, case)
     matched, material_readable = locate_material_pages(src_path, material) if material else ({}, False)
-    mat_rel = rel_posix(material, input_root) if material else None
-    src_rel = rel_posix(src_path, input_root)
+    src_rel = 'starting-draft.pptx' if generated_info else rel_posix(src_path, input_root)
     secs = allocate_seconds(total, n)
     plan_pages = page_specs(plan_in)
     wo_pages = page_specs(wo)
@@ -838,6 +1068,16 @@ def build_plan(case_path, case, workorder, provided_plan, args):
         page['seconds'] = seconds if seconds is not None else secs[i - 1]
         if isinstance(base.get('sources'), list) and base['sources']:
             page['sources'] = base['sources']
+        elif generated_info:
+            gen = generated_info['pages'][i - 1]
+            limitations = list(base.get('limitations') or [])
+            sources = []
+            if mat_rel:
+                sources.append('%s#p.%d' % (mat_rel, gen.get('material_page') or i))
+            limitations.append('Draft deck generated from material text only; figures, '
+                               'charts and speaker notes were not fabricated.')
+            page['sources'] = sources
+            page['limitations'] = list(dict.fromkeys(limitations))
         else:
             sources = ['%s#slide=%d' % (src_rel, i)]
             limitations = list(base.get('limitations') or [])
@@ -869,6 +1109,12 @@ def build_plan(case_path, case, workorder, provided_plan, args):
         'total_seconds': total,
         'pages': pages,
     }
+    if generated_info:
+        plan['starting_deck_generated'] = True
+        plan['generated_from_material'] = mat_rel
+        plan['generated_method'] = ('text-only draft from material into template '
+                                    'placeholders; no figures or notes invented')
+        plan['template_spec'] = 'template_spec.json'
     if wo.get('request') or plan_in.get('request'):
         plan['request'] = wo.get('request') or plan_in.get('request')
     if plan_in.get('source') or plan_in.get('template'):
@@ -1022,6 +1268,80 @@ def app_metadata_ok(pkg, n, size):
         ok_fmt = bool(fmt)
     return ok_slides and ok_fmt, 'Slides=%s PresentationFormat=%s' % (slides, fmt)
 
+def validate_ooxml(source, expected_slides=None):
+    """Post-adaptation OOXML structural validation: every slide parses, has a
+    layout relationship, unique shape ids and an explicit slide content type;
+    sldIdLst resolves; presentation.xml children follow schema order; every
+    internal relationship target exists. Used as a hard global check."""
+    issues = []
+    try:
+        pkg = source if isinstance(source, P.Pptx) else P.Pptx(str(source))
+        pres = P.Presentation(pkg)
+    except Exception as exc:
+        return {'ok': False, 'slides': 0, 'issues': ['package unreadable: %s: %s'
+                                                       % (type(exc).__name__, str(exc)[:160])]}
+    slides = pres.slides()
+    n = len(slides)
+    if expected_slides is not None and n != int(expected_slides):
+        issues.append('slide count %d != expected %s' % (n, expected_slides))
+    order = [P.local(c.tag) for c in pres.xml.el if isinstance(c.tag, str)]
+    required = ('sldMasterIdLst', 'sldIdLst', 'sldSz', 'notesSz')
+    for name in required:
+        if name not in order:
+            issues.append('presentation.xml missing child: ' + name)
+    seq = [order.index(name) for name in
+           ('sldMasterIdLst', 'notesMasterIdLst', 'sldIdLst', 'sldSz', 'notesSz')
+           if name in order]
+    if seq != sorted(seq):
+        issues.append('presentation.xml child order is not schema order: ' + ','.join(order))
+    sld_ids = [s.get('id') for s in slides]
+    if len(sld_ids) != len(set(sld_ids)):
+        issues.append('duplicate sldId values: ' + str(sld_ids))
+    for s in slides:
+        part = s['part']
+        ctype = pkg.content_type_of(part)
+        if not ctype or 'presentationml.slide+xml' not in ctype:
+            issues.append('%s has no slide content type override (got %r)' % (part, ctype))
+        try:
+            root = pkg.load(part)
+        except Exception as exc:
+            issues.append('%s does not parse: %s' % (part, str(exc)[:120]))
+            continue
+        if root is None or P.local(root.tag) != 'sld':
+            issues.append('%s root is not p:sld' % part)
+            continue
+        try:
+            P.sp_tree(root)
+        except Exception as exc:
+            issues.append('%s has no spTree: %s' % (part, str(exc)[:80]))
+        ids = [x.get('id') for x in root.el.iter()
+               if isinstance(x.tag, str) and P.local(x.tag) == 'cNvPr']
+        if len(ids) != len(set(ids)):
+            issues.append('%s has duplicate cNvPr ids' % part)
+        try:
+            if pres.layout_of_slide(part) is None:
+                issues.append('%s has no resolvable slideLayout relationship' % part)
+        except Exception as exc:
+            issues.append('%s rels unreadable: %s' % (part, str(exc)[:80]))
+    # every relationship part parses and every internal target exists
+    dangling = []
+    for name in pkg.names():
+        if not name.endswith('.rels'):
+            continue
+        try:
+            rels = pkg.rels('' if name == '_rels/.rels' else
+                            name.replace('/_rels/', '/').rsplit('.rels', 1)[0])
+        except Exception as exc:
+            issues.append('%s rels malformed: %s' % (name, str(exc)[:100]))
+            continue
+        for r in rels:
+            if not r['external'] and not pkg.has(r['resolved']):
+                dangling.append('%s -> %s' % (name, r['resolved']))
+    if dangling:
+        issues.append('dangling internal relationships: ' + '; '.join(dangling[:6]))
+    return {'ok': not issues, 'slides': n, 'issues': issues[:40]}
+
+
 def check_deck(case, plan, src, tpl, dest, report, output, result, workorder=None,
                plan_problems=None, save_cb=None, required_status=None, status_source=None):
     a, b, t = [P.Pptx(str(x)) for x in (src, dest, tpl)]
@@ -1030,6 +1350,12 @@ def check_deck(case, plan, src, tpl, dest, report, output, result, workorder=Non
     n = len(before)
     issues = result['exceptions']
     flags = result['compliance_checks']
+    ox = validate_ooxml(b, n)
+    flags['ooxml_valid'] = bool(ox['ok'])
+    result['ooxml_validation'] = ox
+    if not ox['ok']:
+        for item in ox['issues'][:10]:
+            issues.append('ooxml_invalid: ' + item)
     flags['page_count'] = bool(n) and n == len(after) and (
         plan.get('slide_count') is None or n == int(plan['slide_count']))
     flags['canvas'] = converted.size == target.size
@@ -1111,6 +1437,7 @@ def check_deck(case, plan, src, tpl, dest, report, output, result, workorder=Non
             'placeholder_inheritance': True,
             'no_crop': True,
             'media_bytes': True,
+            'text_fit': bool(rec.get('text_fit', True)),
         }
         body = b.load(outpart).el
         ids = [e.get('id') for e in body.iter()
@@ -1176,6 +1503,8 @@ def check_deck(case, plan, src, tpl, dest, report, output, result, workorder=Non
             'checks': checks,
             'limitations': list(dict.fromkeys(warnings)),
             'objects': rec.get('objects', []),
+            'fit_actions': rec.get('fit_actions', []),
+            'fit_summary': rec.get('fit_summary', {}),
             'layout': rec.get('layout'),
             'layout_part': rec.get('layout_part'),
             'master': rec.get('layout_master'),
@@ -1196,6 +1525,12 @@ def check_deck(case, plan, src, tpl, dest, report, output, result, workorder=Non
             if 'layout' in bad:
                 detail = ' (requested=%s fallback=%s)' % (spec.get('layout'), rec.get('layout'))
             issues.append('Check page %d: %s%s' % (i + 1, ','.join(bad), detail))
+        unresolved_fit = [a for a in rec.get('fit_actions', [])
+                          if a.get('overflow_remains')]
+        if unresolved_fit:
+            issues.append('text_overflow_unresolved: page %d: %s (shrink stopped at the '
+                          'readability floor; shorten text or split the page)'
+                          % (i + 1, ', '.join(str(a.get('shape')) for a in unresolved_fit[:4])))
         demoted = [o for o in rec.get('objects', [])
                    if (o.get('destination') or {}).get('kind') == 'demoted_shape']
         if demoted:
@@ -1207,15 +1542,34 @@ def check_deck(case, plan, src, tpl, dest, report, output, result, workorder=Non
     result['sources'] = [{'page': p.get('page'), 'layout': p.get('layout'),
                           'sources': p.get('sources')}
                          for p in result.get('content_map', [])]
+    # renderer cross-check summary: page count + per-page rendered text
+    rendered_ok = [p for p in result.get('content_map', [])
+                   if p.get('checks', {}).get('rendered_text') is True]
+    result['render_check'] = {
+        'pdf_exported': bool(ok),
+        'pdf_pages': pdfinfo.get('pages') if ok else 0,
+        'expected_pages': n,
+        'text_pages_verified': len(rendered_ok),
+        'text_coverage_complete': bool(ok and pdfinfo.get('ok') and
+                                       pdfinfo.get('pages') == n and len(rendered_ok) == n),
+        'fonts_not_embedded': pdfinfo.get('fonts_not_embedded') or [],
+    }
+    flags['render_text'] = bool(result['render_check']['text_coverage_complete'])
     # add missing contract fields and fill timing if plan/result mismatch
+    unmapped = []
     for field in contract_fields(case):
         if field not in result:
             result[field] = None
-            issues.append('Additional contract field requires explicit mapping: ' + field)
+            unmapped.append(field)
         elif field not in CANONICAL_RESULT_KEYS and field not in ALIAS_TO_CANON:
             # required by the case but unknown to this verifier: stays null and
-            # is reported honestly instead of letting the run look complete
-            issues.append('Additional contract field requires explicit mapping: ' + field)
+            # is reported honestly; an unmapped REQUIRED key is a structural
+            # contract failure (status=failed, exit 2), not a quality partial
+            unmapped.append(field)
+    for field in unmapped:
+        issues.append('Additional contract field requires explicit mapping: ' + field)
+    if unmapped:
+        result['unmapped_contract_fields'] = sorted(set(unmapped))
     failed_global = [k for k, v in flags.items() if v is False]
     if failed_global:
         issues.append('Global checks failed: ' + ','.join(failed_global))
@@ -1224,10 +1578,40 @@ def check_deck(case, plan, src, tpl, dest, report, output, result, workorder=Non
     if required_status:
         result['required_status'] = required_status
         result['required_status_source'] = status_source
-    result['status'] = required_status if not issues else 'partial'
+    if unmapped:
+        result['status'] = 'failed'
+    else:
+        result['status'] = required_status if not issues else 'partial'
     sync_aliases(result)
     if save_cb:
         save_cb()
+
+def replay_compare(expected_sha, actual_sha, plan_equal=None):
+    """Pure comparison used by --verify: adaptation must be byte-identical."""
+    out = {'equal': bool(expected_sha and actual_sha and expected_sha == actual_sha),
+           'expected_sha256': expected_sha, 'replay_sha256': actual_sha,
+           'stage': 'adapt', 'plan_equal': plan_equal}
+    if plan_equal is False:
+        out['equal'] = False
+        out['stage'] = 'plan'
+    return out
+
+
+def replay_verify(src, tpl, plan, expected_sha, out):
+    """Re-adapt the same inputs into a scratch directory and compare the
+    presentation.pptx hash (and plan serialisation). Leaves the real output
+    untouched; a mismatch is escalated by the caller to status=failed."""
+    tmp = tempfile.mkdtemp(prefix='verify-replay-')
+    try:
+        rep = adapt(str(src), str(tpl), os.path.join(tmp, 'presentation.pptx'),
+                    recipe=plan)
+        plan_path = Path(out) / 'plan.json'
+        plan_now = json.loads(plan_path.read_text('utf-8')) if plan_path.is_file() else None
+        plan_equal = (plan_now == plan)
+        return replay_compare(expected_sha, rep.get('output_sha256'), plan_equal)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description='Adapt a research deck to a real PPTX template and verify it.')
@@ -1237,11 +1621,15 @@ def main(argv=None):
     ap.add_argument('--workorder', type=Path, default=None)
     ap.add_argument('--source', default=None, help='override starting deck path')
     ap.add_argument('--template', default=None, help='override target template path')
+    ap.add_argument('--verify', action='store_true',
+                    help='replay adaptation into a scratch dir and require the same '
+                         'presentation.pptx SHA-256 (mismatch => status=failed, exit 2)')
     ns = ap.parse_args(argv)
     out = ns.out
     out.mkdir(parents=True, exist_ok=True)
     # clear stale artifacts from an earlier run so failures cannot look current
-    for name in ('presentation.pptx', 'presentation.pdf', 'plan.json'):
+    for name in ('presentation.pptx', 'presentation.pdf', 'plan.json',
+                 'template_spec.json', 'starting-draft.pptx'):
         p = out / name
         if p.is_file():
             p.unlink()
@@ -1285,10 +1673,24 @@ def main(argv=None):
             'case': rel_posix(ns.case, Path(ns.case).resolve().parent),
             'workorder': rel_posix(wo_path, Path(ns.case).resolve().parent) if wo_path else None,
             'starting_deck': plan['starting_deck'],
+            'starting_deck_generated': bool(plan.get('starting_deck_generated')),
+            'generated_from_material': plan.get('generated_from_material'),
             'target_template': plan['target_template'],
         }
+        tpl_for_spec = resolve_input(plan['target_template'], [Path(ns.case).resolve().parent])
+        if tpl_for_spec is not None:
+            spec_pkg = P.Pptx(str(tpl_for_spec))
+            spec_pres = P.Presentation(spec_pkg)
+            spec = T.template_spec(spec_pkg, spec_pres)
+            dump(out / 'template_spec.json', spec)
+            result['template_spec'] = {
+                'file': 'template_spec.json',
+                'schema': spec.get('schema'),
+                'layouts': [l['name'] for l in spec.get('layouts', [])],
+                'recommended_layouts': spec.get('recommended_layouts'),
+            }
         save()
-        src = resolve_input(plan['starting_deck'], [Path(ns.case).resolve().parent])
+        src = resolve_input(plan['starting_deck'], [Path(ns.case).resolve().parent, out])
         tpl = resolve_input(plan['target_template'], [Path(ns.case).resolve().parent])
         if src is None or tpl is None:
             raise FileNotFoundError('Resolved plan paths are missing')
@@ -1323,6 +1725,17 @@ def main(argv=None):
         check_deck(case, plan, src, tpl, dest, report, out, result,
                    workorder=workorder, plan_problems=plan_problems, save_cb=save,
                    required_status=required_status, status_source=status_source)
+        if ns.verify:
+            rep = replay_verify(src, tpl, plan, result.get('hashes', {}).get('output'), out)
+            result['verify_replay'] = rep
+            if not rep['equal']:
+                result['status'] = 'failed'
+                result['exceptions'].append(
+                    'verify_replay_mismatch: replayed presentation.pptx hash %s differs '
+                    'from first run %s' % (rep.get('replay_sha256'),
+                                           rep.get('expected_sha256')))
+            sync_aliases(result)
+            save()
     except P.PptxError as e:
         if 'lxml' in str(e):
             result['exceptions'] = [LXML_MISSING, 'Details: ' + str(e)[:200]]

@@ -29,6 +29,12 @@ sys.path.insert(0, str(SCRIPTS))
 from PIL import Image, ImageChops, ImageDraw, ImageFont  # noqa: E402
 import font_resolve  # noqa: E402
 
+try:
+    import fontTools  # noqa: F401
+    HAS_FONTTOOLS = True
+except ImportError:
+    HAS_FONTTOOLS = False
+
 KEEP = "--keep" in sys.argv
 TMP = []
 STATS = {"ok": 0, "fail": 0, "skip": 0}
@@ -75,6 +81,27 @@ def covers(text):
         return False
     got = font_resolve.covers(LATIN_PATH, font_resolve.default_index(LATIN_PATH, text), text)
     return True if got is None else got
+
+
+def required_cps(text):
+    """Unique non-whitespace codepoints in first-seen order, as U+XXXX strings."""
+    out = []
+    for ch in text or "":
+        if ch.isspace():
+            continue
+        cp = "U+%04X" % ord(ch)
+        if cp not in out:
+            out.append(cp)
+    return out
+
+
+def stub_fonttools(case):
+    """PYTHONPATH env that makes ``import fontTools`` raise ImportError."""
+    stub = case.root / "stub" / "fontTools"
+    stub.mkdir(parents=True, exist_ok=True)
+    (stub / "__init__.py").write_text(
+        "raise ImportError('No module named fontTools (simulated)')", encoding="utf8")
+    return {"PYTHONPATH": str(case.root / "stub")}
 
 
 def sha(path):
@@ -228,6 +255,19 @@ def test_basic_english():
     check(len(labels) == 2 and [l["operation"] for l in labels] == ["replace", "replace"], "two replace rows", labels)
     check(all(l["to"] == t["to"] and l["codepoints"] == ["U+%04X" % ord(ch) for ch in t["to"]]
               for l, t in zip(labels, terms)), "approved text and codepoints recorded verbatim")
+    check(all(l.get("glyph_coverage", {}).get("required") == required_cps(l["to"])
+              and l["glyph_coverage"].get("missing") == []
+              and l["glyph_coverage"].get("font") == Path(LATIN_PATH).name
+              and l["glyph_coverage"].get("font_index") == 0
+              and l["glyph_coverage"].get("method") in ("cmap", "pillow_probe")
+              for l in labels),
+          "each row records required codepoints, resolved font and no missing glyphs",
+          [l.get("glyph_coverage") for l in labels])
+    gc = (audit or {}).get("glyph_coverage") or {}
+    check(gc.get("labels_checked") == 2 and gc.get("missing_codepoints") == []
+          and gc.get("fonts") == [{"font": Path(LATIN_PATH).name, "font_index": 0}]
+          and gc.get("fonttools_available") is HAS_FONTTOOLS,
+          "audit summarises glyph coverage (fonts, union of codepoints, missing=[])", gc)
     check(all(isinstance(l["font_size"], int) and 12 <= l["font_size"] <= 22 for l in labels),
           "font size stays inside [min_size, size]", [(l["id"], l["font_size"]) for l in labels])
     check(all(l["alignment"] and l["ink_box"] and l["changed_pixels"] > 0 for l in labels),
@@ -302,6 +342,11 @@ def test_bilingual_and_delete():
     want_index = font_resolve.default_index(CJK_PATH, "入口", None)
     check(rows.get("inlet", {}).get("font_index") == want_index,
           "font_index matches default_index for CJK text (%s)" % want_index, rows.get("inlet", {}).get("font_index"))
+    cov = rows.get("inlet", {}).get("glyph_coverage") or {}
+    check(cov.get("required") == required_cps("入口\nInlet port") and cov.get("missing") == []
+          and cov.get("font_index") == want_index and cov.get("font") == Path(CJK_PATH).name
+          and cov.get("method") in ("cmap", "pillow_probe"),
+          "bilingual row records glyph coverage against the CJK face index", cov)
     check("".join(x["line"] for x in rows["outlet"]["lines"]) == "出口 (outlet)"
           and "".join(x["line"] for x in rows["inlet"]["lines"]) == "入口Inlet port",
           "wrapped bilingual lines keep every character in order",
@@ -730,9 +775,154 @@ def test_determinism_and_tamper():
     (c.out / "labels_check.json").write_text(json.dumps(dict(a, outside_changed_pixels=7)), encoding="utf8")
     check(c.verify().returncode == 2, "tampered audit is detected")
     c.run()
+    a = c.audit() or {}
+    g = dict(a.get("glyph_coverage") or {}, missing_codepoints=["U+0041"])
+    (c.out / "labels_check.json").write_text(json.dumps(dict(a, glyph_coverage=g), ensure_ascii=False),
+                                              encoding="utf8")
+    v = c.verify()
+    check(v.returncode == 2 and "glyph coverage mismatch" in v.stderr
+          and (c.result() or {}).get("status") == "fail",
+          "tampered glyph_coverage summary is detected and result.json is rewritten as fail",
+          v.stderr.strip()[:160])
+    c.run()
     empty = c.root / "empty"
     v = run(["--input", c.inp, "--output", empty, "--verify"])
     check(v.returncode == 2 and "run the edit step first" in v.stderr, "verify on an empty output dir explains what to do", v.stderr)
+    return c
+
+
+def test_language_aliases():
+    section("N. Language-key aliases (中文/英文, zh_cn/en_us, 双语) and pending when a language is missing")
+    if not (CJK_PATH and CJK_NAME):
+        skip("language aliases", "no CJK TrueType font found on this machine")
+        return None
+    c = Case("aliases")
+    c.text("入口", (40, 40), path=CJK_PATH, size=22).text("出口", (40, 140), path=CJK_PATH, size=22)
+    c.text("Inlet", (320, 40), size=22).text("出口", (320, 140), path=CJK_PATH, size=22)
+    b1 = c.ink((0, 0, 220, 110)); b2 = c.ink((0, 120, 220, 210))
+    b3 = c.ink((280, 0, 520, 110)); b4 = c.ink((280, 120, 520, 210))
+    c.save()
+    boxes = [[b1[0] - 6, b1[1] - 6, 120, 68], c.padded(b2, 8),
+             [b3[0] - 6, b3[1] - 6, 150, 46], [b4[0] - 6, b4[1] - 6, 120, 68]]
+    terms = [{"id": "both", "中文": "入口", "英文": "Inlet port", "box": boxes[0]},
+             {"id": "one", "中文": "出口", "box": boxes[1]},
+             {"id": "en_alias", "lang": "en", "英文": "Inlet", "from": "Inlet", "box": boxes[2]},
+             {"id": "lang_alias", "lang": "双语", "zh_cn": "出口", "en_us": "Outlet", "box": boxes[3]}]
+    c.write_inputs(terms, rules={"font": CJK_NAME, "size": 24, "min_size": 14, "max_lines": 3})
+    r = c.run()
+    res, audit = c.result(), c.audit()
+    rows = {x["id"]: x for x in (audit or {}).get("labels", [])}
+    check(r.returncode == 0, "edit exits 0 with alias keys", r.stderr)
+    check(res and res.get("status") == "partial" and res.get("pending_labels") == ["one"],
+          "only the row missing a language is pending", res and (res.get("status"), res.get("pending_labels")))
+    check(rows.get("both", {}).get("operation") == "replace"
+          and rows["both"].get("to") == "入口\nInlet port",
+          "中文/英文 without lang builds zh line + en line", rows.get("both", {}).get("to"))
+    check(rows.get("lang_alias", {}).get("operation") == "replace"
+          and rows["lang_alias"].get("to") == "出口\nOutlet",
+          "lang:双语 with zh_cn/en_us aliases builds the bilingual target", rows.get("lang_alias", {}).get("to"))
+    check(rows.get("en_alias", {}).get("operation") == "replace"
+          and rows["en_alias"].get("to") == "Inlet",
+          "single-language row reads the 英文 alias", rows.get("en_alias", {}).get("to"))
+    one = rows.get("one", {})
+    check(one.get("operation") == "kept" and one.get("pending") is True
+          and "only zh" in (one.get("reason") or "") and "not specified" in (one.get("reason") or "")
+          and one.get("changed_pixels") == 0,
+          "row with only one language and no lang is kept unchanged, not guessed",
+          (one.get("operation"), one.get("reason")))
+    orig, final = c.original(), c.figure()
+    m = maxdiff(orig, final)
+    x, y, w, h = boxes[1]
+    check(m.crop((x, y, x + w, y + h)).getbbox() is None, "pending-language box is bit-identical to the source")
+    check(outside_diff(orig, final, boxes) is None, "zero difference outside the four boxes")
+    top = (audit or {}).get("glyph_coverage") or {}
+    check(top.get("missing_codepoints") == []
+          and {"font": Path(CJK_PATH).name, "font_index": font_resolve.default_index(CJK_PATH, "入口", None)}
+          in (top.get("fonts") or []),
+          "audit glyph coverage lists the CJK face and no missing codepoints", top)
+    check(c.verify().returncode == 0, "verify exits 0 with alias keys and a pending label", c.verify().stderr)
+
+    c2 = Case("alias2")
+    c2.text("入口", (40, 40), path=CJK_PATH, size=22)
+    b = c2.ink((0, 0, 200, 100))
+    c2.save()
+    c2.write_inputs({"edits": [
+        {"id": "zh", "lang": "zh", "中文": "入口", "from": "入口", "box": [b[0] - 6, b[1] - 6, 110, 46]},
+        {"id": "en", "lang": "English", "english": "Inlet", "box": [220, 30, 140, 46]}]},
+        rules={"font": CJK_NAME, "size": 24, "min_size": 14})
+    r2 = c2.run()
+    res2, a2 = c2.result(), c2.audit()
+    rows2 = {x["id"]: x for x in (a2 or {}).get("labels", [])}
+    check(r2.returncode == 0 and (res2 or {}).get("status") == "success"
+          and rows2.get("zh", {}).get("to") == "入口" and rows2.get("zh", {}).get("operation") == "replace"
+          and rows2.get("en", {}).get("to") == "Inlet" and rows2.get("en", {}).get("operation") == "replace",
+          "wrapped {\"edits\": [...]} terms, lang:zh + 中文 alias and lang:English normalisation",
+          (r2.returncode, r2.stderr, {k: v.get("to") for k, v in rows2.items()}))
+    check(c2.verify().returncode == 0, "verify exits 0 with the wrapped terms table", c2.verify().stderr)
+    return c
+
+
+def test_fonttools_missing():
+    section("O. fontTools unavailable: glyph coverage degrades to Pillow probe honestly")
+    c = Case("noft")
+    c.text("Inlet", (40, 40), size=22)
+    c.save()
+    c.write_inputs([{"id": "a", "from": "Inlet", "to": "Inlet port", "box": [30, 30, 160, 46]}])
+    r = c.run(env_extra=stub_fonttools(c))
+    audit = c.audit()
+    row = ((audit or {}).get("labels") or [{}])[0]
+    cov = row.get("glyph_coverage") or {}
+    check(r.returncode == 0 and (c.result() or {}).get("status") == "success",
+          "edit without fontTools exits 0", r.stderr)
+    check(cov.get("method") == "pillow_probe" and cov.get("fonttools") is False
+          and cov.get("missing") == [] and cov.get("required") == required_cps("Inlet port"),
+          "row records pillow_probe coverage with no missing codepoints", cov)
+    check("fontTools unavailable" in (cov.get("note") or ""),
+          "coverage note states that fontTools was unavailable", cov.get("note"))
+    top = (audit or {}).get("glyph_coverage") or {}
+    check(top.get("methods") == ["pillow_probe"] and top.get("fonttools_available") is False
+          and top.get("missing_codepoints") == [],
+          "audit summary reports pillow_probe instead of a cmap check", top)
+
+    c2 = Case("noftmissing")
+    c2.text("Inlet", (40, 40), size=22)
+    c2.save()
+    c2.write_inputs([{"id": "a", "to": "入口", "box": [30, 30, 160, 46]}], rules={"font": LATIN_NAME})
+    r2 = c2.run(env_extra=stub_fonttools(c2))
+    a2 = c2.audit()
+    row2 = ((a2 or {}).get("labels") or [{}])[0]
+    cov2 = row2.get("glyph_coverage") or {}
+    check(r2.returncode == 0 and a2 and a2.get("status") == "partial"
+          and row2.get("operation") == "kept" and cov2.get("missing") == ["U+5165", "U+53E3"]
+          and cov2.get("method") == "pillow_probe",
+          "missing glyphs are still listed without fontTools", (row2.get("operation"), cov2))
+    return c
+
+
+def test_post_export_tamper():
+    section("P. Post-export figure edit: --verify exits 2 and rewrites result.json as fail")
+    c = Case("postexport")
+    c.text("Inlet", (40, 40), size=22).text("Outlet", (40, 120), size=22)
+    c.save()
+    c.write_inputs([{"id": "a", "from": "Inlet", "to": "Inlet port", "box": [30, 30, 150, 42]},
+                    {"id": "b", "from": "Outlet", "to": "Outlet tube", "box": [30, 110, 150, 42]}])
+    r = c.run()
+    check(r.returncode == 0 and (c.result() or {}).get("status") == "success" and c.verify().returncode == 0,
+          "clean run edits and verifies", r.stderr)
+    # valid PNG rewrite (not a corrupt byte flip): one pixel inside the first box
+    img = c.figure()
+    img.putpixel((70, 50), (255, 0, 255, 255))
+    img.save(c.out / "figure.png", "PNG")
+    v = c.verify()
+    res = c.result()
+    check(v.returncode == 2, "verify exits 2 after a valid-PNG edit of the exported figure", v.stderr)
+    check(res is not None and res.get("status") == "fail" and res.get("stage") == "verify"
+          and "success" not in json.dumps(res),
+          "result.json is rewritten as status=fail, stage=verify", res)
+    check("render mismatch" in v.stderr and (c.out / "labels_check.json").is_file(),
+          "the failure names the changed box and leaves the audit file in place", v.stderr.strip()[:200])
+    c.run()
+    check(c.verify().returncode == 0, "re-running the edit restores success and verifies")
     return c
 
 
@@ -791,6 +981,9 @@ def main():
     test_probe()
     test_contract_and_extras()
     test_determinism_and_tamper()
+    test_language_aliases()
+    test_fonttools_missing()
+    test_post_export_tamper()
     test_pillow_missing()
     section("Y. Skill directory unchanged by the test run")
     after = snapshot(HERE)

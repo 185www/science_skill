@@ -10,8 +10,11 @@ directory; the skill tree is hashed before and after and must be unchanged.
   python selftest.py            # standard-library runner; fixtures need PyMuPDF + python-pptx
   PYTHONDONTWRITEBYTECODE=1 python selftest.py
 
-Exit code 0 = every check passed, 1 = at least one failed, 0 with SKIPPED when
-the skill's own dependencies (PyMuPDF, python-pptx) are not installed.
+Exit code 0 = every check passed, 1 = at least one failed.  When PyMuPDF /
+python-pptx are not installed the dependency-free groups (OOXML structure,
+action titles / ghost deck, text fit, contract mapping, evidence map, replay
+compare, version record, sidecars) still run and the fixture groups are printed
+as SKIPPED; the exit code is then based on the dependency-free checks.
 """
 import hashlib
 import json
@@ -25,12 +28,15 @@ sys.dont_write_bytecode = True
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.join(ROOT, 'scripts')
+if SCRIPTS not in sys.path:
+    sys.path.insert(0, SCRIPTS)
 PAPER_PPT = os.path.join(SCRIPTS, 'paper_ppt.py')
 RENDER = os.path.join(SCRIPTS, 'render.py')
 TO_JSON = os.path.join(SCRIPTS, 'deck_to_json.py')
 ENV = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
 SECS = 300
 RESULTS = []
+SKIPPED = []
 
 
 def check(name, cond, detail=''):
@@ -263,6 +269,291 @@ def plan_base(fig_bbox):
 
 # --------------------------------------------------------------------------- test groups
 
+MINI_CT = ('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+           '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.'
+           'relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
+           '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.'
+           'openxmlformats-officedocument.presentationml.presentation.main+xml"/>'
+           '<Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.'
+           'openxmlformats-officedocument.presentationml.slide+xml"/></Types>')
+MINI_RELS = ('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+             '<Relationship Id="rId1" Type="x" Target="ppt/presentation.xml"/></Relationships>')
+MINI_PRES = ('<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+             'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+             '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>')
+MINI_PRELS = ('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+              '<Relationship Id="rId1" Type="x" Target="slides/slide1.xml"/></Relationships>')
+MINI_SLIDE = ('<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+              'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree>'
+              '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+              '<p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="t"/><p:cNvSpPr/><p:nvPr/>'
+              '</p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
+              '</p:spTree></p:cSld></p:sld>')
+
+
+def min_ooxml(path, mutate=None, extra=None):
+    import zipfile
+    parts = {'[Content_Types].xml': MINI_CT, '_rels/.rels': MINI_RELS,
+             'ppt/presentation.xml': MINI_PRES, 'ppt/_rels/presentation.xml.rels': MINI_PRELS,
+             'ppt/slides/slide1.xml': MINI_SLIDE}
+    if extra:
+        parts.update(extra)
+    if mutate:
+        mutate(parts)
+    with zipfile.ZipFile(path, 'w') as z:
+        for n, v in parts.items():
+            z.writestr(n, v)
+    return path
+
+
+def t_pure(tmp):
+    """Dependency-free checks: OOXML structure, action titles / ghost deck, text
+    fit, contract mapping, evidence map, replay comparison, version record and
+    sidecar writing.  These run even when PyMuPDF / python-pptx are absent."""
+    import deck_check
+    import deck_build
+    import paper_ppt
+
+    d = os.path.join(tmp, 'pure')
+    os.makedirs(d)
+
+    # --- OOXML structural validator on a minimal hand-built package
+    ok = min_ooxml(os.path.join(d, 'ok.pptx'))
+    rep = deck_build.validate_ooxml(ok)
+    check('pure.ooxml-valid-package', rep.get('ok') is True and rep.get('slide_count') == 1
+          and all(rep.get('checks', {}).values()) and len(rep.get('checks', {})) == 8, rep)
+    p = min_ooxml(os.path.join(d, 'dup.pptx'),
+                  mutate=lambda ps: ps.__setitem__('ppt/slides/slide1.xml',
+                                                   MINI_SLIDE.replace('id="2"', 'id="1"')))
+    rc = [e['code'] for e in deck_build.validate_ooxml(p)['errors']]
+    check('pure.ooxml-duplicate-shape-id', 'SHAPE_ID_DUPLICATE' in rc, rc)
+    p = min_ooxml(os.path.join(d, 'rel.pptx'),
+                  mutate=lambda ps: ps.__setitem__(
+                      'ppt/_rels/presentation.xml.rels',
+                      MINI_PRELS.replace('slides/slide1.xml', 'slides/slide9.xml')))
+    rc = [e['code'] for e in deck_build.validate_ooxml(p)['errors']]
+    check('pure.ooxml-missing-rel-target', 'REL_TARGET_MISSING' in rc, rc)
+    p = min_ooxml(os.path.join(d, 'ct.pptx'), extra={'ppt/media/x.jpg': 'x'})
+    rc = [e['code'] for e in deck_build.validate_ooxml(p)['errors']]
+    check('pure.ooxml-missing-content-type', 'CONTENT_TYPE_MISSING' in rc, rc)
+    p = min_ooxml(os.path.join(d, 'xml.pptx'), extra={'ppt/bad.xml': '<bad'})
+    rc = [e['code'] for e in deck_build.validate_ooxml(p)['errors']]
+    check('pure.ooxml-unparsable-xml', 'XML_UNPARSABLE' in rc, rc)
+    p = min_ooxml(os.path.join(d, 'req.pptx'),
+                  mutate=lambda ps: ps.pop('ppt/presentation.xml'))
+    rc = [e['code'] for e in deck_build.validate_ooxml(p)['errors']]
+    check('pure.ooxml-required-part', 'REQUIRED_PART_MISSING' in rc, rc)
+    p = os.path.join(d, 'garbage.pptx')
+    open(p, 'wb').write(b'not a zip')
+    rc = [e['code'] for e in deck_build.validate_ooxml(p)['errors']]
+    check('pure.ooxml-not-a-zip', 'ZIP_UNREADABLE' in rc, rc)
+    # two slides in the wrong sldIdLst order -> order error (rides on the r:id attr fix)
+    pres2 = MINI_PRES.replace('<p:sldId id="256" r:id="rId1"/>',
+                              '<p:sldId id="256" r:id="rId2"/><p:sldId id="257" r:id="rId1"/>')
+    prels2 = MINI_PRELS.replace('</Relationships>',
+                                '<Relationship Id="rId2" Type="x" Target="slides/slide2.xml"/>'
+                                '</Relationships>')
+    ct2 = MINI_CT.replace('</Types>', '<Override PartName="/ppt/slides/slide2.xml" '
+                          'ContentType="application/vnd.openxmlformats-officedocument.'
+                          'presentationml.slide+xml"/></Types>')
+    p = min_ooxml(os.path.join(d, 'order.pptx'), extra={'ppt/slides/slide2.xml': MINI_SLIDE},
+                  mutate=lambda ps: ps.update({'[Content_Types].xml': ct2,
+                                               'ppt/presentation.xml': pres2,
+                                               'ppt/_rels/presentation.xml.rels': prels2}))
+    rc = [e['code'] for e in deck_build.validate_ooxml(p)['errors']]
+    check('pure.ooxml-sldid-order', 'SLDID_ORDER' in rc, rc)
+
+    # --- action title / ghost deck
+    topics = ['Methods', 'Results', 'Discussion', 'Limitations', 'Conclusions', '引言', '方法',
+              'Table 1', 'Figure 2']
+    check('pure.action-title-topic-labels',
+          all(deck_check.classify_title(t)['kind'] == 'topic' and
+              deck_check.classify_title(t)['action_title'] is False for t in topics),
+          [(t, deck_check.classify_title(t)['kind']) for t in topics])
+    check('pure.action-title-topic-prefix',
+          deck_check.classify_title('Methods: LED tests at 0.72 W')['kind'] == 'topic_prefixed',
+          deck_check.classify_title('Methods: LED tests at 0.72 W'))
+    check('pure.action-title-evidence-label',
+          deck_check.classify_title('Table 1: Removal efficiency of each run')['kind']
+          == 'evidence_label' and deck_check.classify_title('图 1 去除率对比')['kind']
+          == 'evidence_label')
+    check('pure.action-title-claim',
+          deck_check.classify_title('Nitrogen-doped ZnO reached 71.6 % after 60 min.')['action_title']
+          is True and deck_check.classify_title('Still water samples were tested at 25 C.')['action_title']
+          is True)
+    check('pure.action-title-opening-nominal',
+          deck_check.classify_title('Visible-Light ZnO Photocatalysis of Methylene Blue', 'opening')
+          ['kind'] == 'nominal')
+    good_titles = [
+        {'slide': 1, 'role': 'opening',
+         'title': 'Visible-Light Photocatalytic Removal of Methylene Blue on ZnO Films'},
+        {'slide': 2, 'role': 'findings',
+         'title': 'Films were tested under a 450 nm LED at 0.72 W.'},
+        {'slide': 3, 'role': 'result_table',
+         'title': 'Table 1: Removal efficiency of each run after 60 min'},
+        {'slide': 4, 'role': 'figure',
+         'title': 'Figure 1: Removal of methylene blue over time'},
+        {'slide': 5, 'role': 'closing',
+         'title': 'The measurements cover a single dye concentration and one lamp power.'}]
+    gd = deck_check.ghost_deck(good_titles)
+    check('pure.ghost-deck-good-story', gd['story_ok'] is True and gd['strict_ok'] is True
+          and gd['topic_titles'] == [] and gd['counts']['action'] == 2
+          and gd['counts']['evidence_label'] == 2, deck_check.summary(gd))
+    bad = deck_check.ghost_deck([{'slide': 1, 'title': 'Introduction'},
+                                 {'slide': 2, 'title': 'Methods'},
+                                 {'slide': 3, 'title': 'Results'},
+                                 {'slide': 4, 'title': 'Conclusions'}])
+    check('pure.ghost-deck-topic-fails', bad['story_ok'] is False
+          and len(bad['topic_titles']) == 4 and bad['checks']['no_topic_titles'] is False,
+          deck_check.summary(bad))
+    weak = deck_check.ghost_deck([{'slide': 1, 'title': 'Methods: LED tests at 0.72 W'},
+                                  {'slide': 2, 'title': 'Films reached 71.6 % after 60 min.'}])
+    check('pure.ghost-deck-prefixed-weak', weak['story_ok'] is True and weak['strict_ok'] is False
+          and len(weak['weak_titles']) == 1, deck_check.summary(weak))
+
+    # --- text fit / split
+    r = deck_build.fit_size_report(['Short claim.'], 3000000, 1000000, 22, 12, bullet=True)
+    check('pure.fit-fits-at-max', r['fit_action'] == 'fits' and r['size'] == 22
+          and r['overflow'] is False, r)
+    r = deck_build.fit_size_report(['A sentence that wraps across a few lines here'],
+                                   1500000, 900000, 22, 12, bullet=True)
+    check('pure.fit-shrinks-not-below-floor',
+          r['fit_action'].startswith('shrunk_to_') and 12 <= r['size'] < 22
+          and r['overflow'] is False and r['estimated_lines'] >= 1, r)
+    r = deck_build.fit_size_report(['A moderately long sentence ' * 20], 600000, 200000,
+                                   22, 12, bullet=True)
+    check('pure.fit-overflow-at-floor',
+          r['fit_action'] == 'overflow_at_min_pt_needs_split' and r['size'] == 12
+          and r['overflow'] is True, r)
+    chunks = deck_build.split_text_chunks(['A sentence that wraps across a few lines here ' * 3] * 6,
+                                          1500000, 900000, 22, 12, bullet=True)
+    check('pure.split-text-chunks', len(chunks) > 1
+          and sum(len(c) for c in chunks) == 6, [len(c) for c in chunks])
+    spill = {'slides': [{'title': 'Claim', 'bullets': ['A moderately long sentence ' * 12] * 8,
+                         'seconds': 40, 'sources': [{'quote': 'q', 'page': 1}]}]}
+    sp = deck_build.split_overflow_specs(spill, 1000000, 400000, 4)
+    check('pure.plan-overflow-split', len(sp['plan']['slides']) > 1
+          and sp['split_count'] == len(sp['plan']['slides']) - 1
+          and sum(s.get('seconds', 0) for s in sp['plan']['slides']) == 40
+          and sp['events'][0]['fit_action'].startswith('split_into_'), sp['events'])
+    sp0 = deck_build.split_overflow_specs(spill, 1000000, 400000, 1)
+    check('pure.plan-overflow-no-spare', len(sp0['plan']['slides']) == 1 and sp0['split_count'] == 0
+          and sp0['events'][0]['fit_action'] == 'overflow_at_min_pt_needs_split', sp0['events'])
+
+    # --- output_contract: aliases, literal, required field
+    c = paper_ppt.parse_output_contract({'output_contract': {
+        'slides': {'type': 'path', 'value': 'talk.pptx'}, 'page_count': 3,
+        'evidence': 'evidence_map', 'run_status': 'status'}})
+    check('pure.contract-parse-forms',
+          c['slides']['filename'] == 'talk.pptx' and c['page_count']['literal'] == 3
+          and c['evidence']['alias'] == 'evidence_map' and c['run_status']['alias'] == 'status', c)
+    c2 = paper_ppt.parse_output_contract({'output_contract': 'deck.pptx'})
+    check('pure.contract-string-filename', c2['editable_source']['filename'] == 'deck.pptx', c2)
+    try:
+        paper_ppt.validate_contract_required(
+            paper_ppt.parse_output_contract({'output_contract': {
+                'mystery': {'type': 'metric', 'required': True}}}))
+        bad_req = None
+    except paper_ppt.ContractError as e:
+        bad_req = e
+    check('pure.contract-required-unmapped', bad_req is not None
+          and bad_req.fields == ['mystery'] and 'mystery' in str(bad_req), bad_req)
+    try:
+        paper_ppt.validate_contract_required(
+            paper_ppt.parse_output_contract({'output_contract': {'deck_file': 'talk.pptx'}}),
+            {'output_contract_required': ['absent_field']})
+        bad_req2 = None
+    except paper_ppt.ContractError as e:
+        bad_req2 = e
+    check('pure.contract-required-workorder-list', bad_req2 is not None
+          and bad_req2.fields == ['absent_field'], bad_req2)
+    check('pure.contract-required-mapped-ok',
+          paper_ppt.validate_contract_required(
+              paper_ppt.parse_output_contract({'output_contract': {
+                  'deck_file': 'talk.pptx', 'page_count': 0,
+                  'note': {'type': 'string', 'value': 'x', 'required': True}}})) ==
+          ['note'])
+    res = {'status': 'done', 'editable_source': 'talk.pptx', 'export_artifact': '',
+           'content_map': [{'slide': 1}], 'limitations': []}
+    cr = paper_ppt.apply_contract(res, paper_ppt.parse_output_contract({'output_contract': {
+        'deck_file': 'talk.pptx', 'page_count': 0, 'evidence': 'evidence_map',
+        'run_status': 'status'}}), 'c1', 'talk.pptx')
+    check('pure.contract-apply-report',
+          res['deck_file'] == 'talk.pptx' and res['page_count'] == 0
+          and res['evidence'] == [{'slide': 1}] and res['run_status'] == 'done'
+          and set(cr['filled']) == {'deck_file', 'page_count', 'evidence', 'run_status'}
+          and cr['unfilled'] == [], cr)
+    res2 = {'status': 'done', 'content_map': [], 'limitations': []}
+    cr2 = paper_ppt.apply_contract(
+        res2, paper_ppt.parse_output_contract({'output_contract': {'mystery': 'free text value'}}),
+        'c1', '')
+    check('pure.contract-unmapped-optional', cr2['unfilled'] == ['mystery']
+          and res2['mystery'] == '' and any('mystery' in x for x in res2['limitations']),
+          (cr2, res2.get('limitations')))
+    check('pure.completion-word',
+          paper_ppt.completion_word({'success_status': 'done'}) == 'done'
+          and paper_ppt.completion_word({'request': 'report status ok on completion'}) == 'ok'
+          and paper_ppt.completion_word({}) == 'success')
+
+    # --- early partial skeleton, evidence map, replay compare, version record
+    sk = paper_ppt.early_partial_payload('case-x')
+    check('pure.early-partial-skeleton',
+          sk['status'] == 'partial' and sk['stage'] == 'started' and sk['case_id'] == 'case-x'
+          and sk['content_map'] == [] and 'limitations' in sk, sk)
+    cmap = [{'slide': 1, 'role': 'findings', 'table_label': 'Table 1', 'claims': [
+        {'claim': 'a', 'source_page': 1, 'quote': 'q1', 'quote_on_cited_page': True},
+        {'claim': 'b', 'source_page': 2, 'quote': 'q2', 'quote_on_cited_page': False,
+         'found_on_page': 1}]},
+        {'slide': 2, 'role': 'closing', 'claims': []}]
+    ev = paper_ppt.build_evidence_map(cmap)
+    check('pure.evidence-map-statuses',
+          ev['summary'] == {'points': 2, 'verified': 1, 'unverified': 1, 'all_verified': False}
+          and ev['entries'][0]['status'] == 'verified'
+          and ev['entries'][1]['status'] == 'unverified'
+          and ev['entries'][1]['found_on_page'] == 1
+          and ev['entries'][0]['verbatim_quote'] == 'q1'
+          and ev['entries'][0]['figure_or_table'] == 'Table 1', ev['summary'])
+    a = {'status': 'success', 'editable_source_sha256': 'h', 'content_map': [],
+         'runtime': {'time': 't1'}, 'elapsed_seconds': 1.0, 'verify': {'ok': True}}
+    b = {'status': 'success', 'editable_source_sha256': 'h', 'content_map': [],
+         'runtime': {'time': 't2'}, 'elapsed_seconds': 2.0}
+    check('pure.replay-compare-ignores-timing', paper_ppt.replay_compare(a, b)['ok'] is True,
+          paper_ppt.replay_compare(a, b))
+    b2 = dict(b, content_map=[{'slide': 9}])
+    rc = paper_ppt.replay_compare(a, b2)
+    check('pure.replay-compare-detects-mismatch', rc['ok'] is False
+          and 'content_map' in rc['mismatches'], rc['mismatches'])
+    f1, f2, f3 = (os.path.join(d, n) for n in ('in.pdf', 'in.pptx', 'in.json'))
+    for f in (f1, f2, f3):
+        open(f, 'w', encoding='utf-8').write('x')
+    vr = paper_ppt.build_version_record(f1, f2, f3, 'deadbeef')
+    check('pure.version-record',
+          vr['skill_version'].startswith('R8') and vr['deck_sha256'] == 'deadbeef'
+          and vr['inputs']['pdf']['sha256'] == sha256(f1)
+          and len(vr['scripts_sha256'].get('paper_ppt.py', '')) == 64
+          and len(vr['scripts_sha256'].get('deck_check.py', '')) == 64, vr)
+
+    # --- sidecar files
+    sdir = os.path.join(d, 'side')
+    os.makedirs(sdir)
+    res = {'content_map': [{'slide': 1}], 'deck_check': {'story_ok': True, 'topic_titles': []},
+           'evidence_map': [{'slide': 1, 'status': 'verified'}],
+           'evidence_map_summary': {'points': 1, 'verified': 1}}
+    written = paper_ppt.write_sidecars(sdir, res)
+    dc = json.load(open(os.path.join(sdir, 'deck_check.json'), encoding='utf-8')) \
+        if os.path.exists(os.path.join(sdir, 'deck_check.json')) else {}
+    em = json.load(open(os.path.join(sdir, 'evidence_map.json'), encoding='utf-8')) \
+        if os.path.exists(os.path.join(sdir, 'evidence_map.json')) else {}
+    check('pure.sidecars-written', written == ['deck_check.json', 'evidence_map.json']
+          and dc.get('story_ok') is True and em.get('entries', [{}])[0].get('status') == 'verified'
+          and em.get('summary', {}).get('points') == 1, (written, dc, em))
+    sdir2 = os.path.join(d, 'side_empty')
+    os.makedirs(sdir2)
+    check('pure.sidecars-skipped-without-map',
+          paper_ppt.write_sidecars(sdir2, {'content_map': []}) == []
+          and os.listdir(sdir2) == [], os.listdir(sdir2))
+
+
 def t_auto_en(tmp):
     d = os.path.join(tmp, 'en')
     os.makedirs(d)
@@ -321,6 +612,39 @@ def t_auto_en(tmp):
           and tmp not in json.dumps(r, ensure_ascii=False))
     raw = open(os.path.join(out, 'result.json'), encoding='utf-8').read()
     check('en.no-abs-temp-in-raw-result', tmp not in raw)
+    # R8: OOXML structure, ghost deck, evidence map, fit report, sidecars, version record
+    oo = r.get('ooxml_check') or {}
+    check('en.ooxml-ok', oo.get('ok') is True and all((oo.get('checks') or {}).values())
+          and len(oo.get('checks') or {}) == 8 and cc.get('ooxml_ok') is True
+          and cc.get('ooxml_errors') == 0, oo)
+    dc = r.get('deck_check') or {}
+    check('en.deck-check-ghost-story', dc.get('story_ok') is True and dc.get('strict_ok') is True
+          and dc.get('topic_titles') == [] and (dc.get('counts') or {}).get('evidence_label') == 2
+          and cc.get('deck_ghost_story_ok') is True, dc.get('summary') or dc.get('counts'))
+    ev = r.get('evidence_map') or []
+    total_claims = sum(len(m.get('claims') or []) for m in cm)
+    check('en.evidence-map-all-verified',
+          len(ev) == total_claims and (r.get('evidence_map_summary') or {}).get('all_verified') is True
+          and (r.get('evidence_map_summary') or {}).get('points') == total_claims
+          and all(e.get('status') == 'verified' and e.get('source_page') and e.get('quote')
+                  for e in ev), (len(ev), total_claims, r.get('evidence_map_summary')))
+    check('en.fit-actions-recorded',
+          all(m.get('fit_action') and isinstance(m.get('fit'), dict) for m in cm)
+          and len(cc.get('fit_actions') or []) == len(cm)
+          and cc.get('fit_overflow_slides') == [], [m.get('fit_action') for m in cm])
+    dc_file = os.path.join(out, 'deck_check.json')
+    ev_file = os.path.join(out, 'evidence_map.json')
+    check('en.sidecar-files',
+          os.path.isfile(dc_file) and os.path.isfile(ev_file)
+          and json.load(open(dc_file, encoding='utf-8')).get('story_ok') is True
+          and json.load(open(ev_file, encoding='utf-8')).get('summary', {}).get('points') == total_claims,
+          sorted(os.listdir(out)))
+    vr = r.get('version_record') or {}
+    check('en.version-record',
+          vr.get('skill_version', '').startswith('R8')
+          and vr.get('deck_sha256') == r.get('editable_source_sha256')
+          and len((vr.get('scripts_sha256') or {}).get('deck_check.py', '')) == 64
+          and (vr.get('inputs') or {}).get('pdf', {}).get('sha256') == sha256(pdf), vr)
     return d, pdf, tpl, wo, out, meta, r
 
 
@@ -358,6 +682,11 @@ def t_auto_zh(tmp):
     check('zh.deck-to-json', pj.returncode == 0 and deck.get('slide_count') == 4 and deck.get('result_status') == 'done',
           pj.stdout[:200] or pj.stderr[:200])
     check('zh.chinese-notes', all(n.startswith('讲解（') and '来源：第 ' in n for n in notes), notes[:1])
+    check('zh.ooxml-and-ghost-deck',
+          (r.get('ooxml_check') or {}).get('ok') is True
+          and (r.get('deck_check') or {}).get('story_ok') is True
+          and (r.get('deck_check') or {}).get('counts', {}).get('evidence_label') == 1,
+          ((r.get('ooxml_check') or {}).get('ok'), (r.get('deck_check') or {}).get('counts')))
     return d, out
 
 
@@ -413,6 +742,24 @@ def t_deck_to_json(tmp, en_out):
     except Exception:
         err = {}
     check('tojson.bad-file-graceful', pb.returncode == 1 and err.get('error') == 'DECK_UNREADABLE', pb.stdout[:160])
+    # standalone ghost-deck CLI (--check-deck alias)
+    ck = run([PAPER_PPT, 'check-deck', '--pptx', os.path.join(en_out, 'presentation.pptx'),
+              '--result', os.path.join(en_out, 'result.json'),
+              '--out', os.path.join(tmp, 'deck_check_cli.json')], cwd=tmp)
+    try:
+        ck_json = json.loads(ck.stdout.strip().splitlines()[-1])
+    except Exception:
+        ck_json = {}
+    check('checkdeck.cli-ok', ck.returncode == 0 and ck_json.get('status') == 'success'
+          and (ck_json.get('deck_check') or {}).get('story_ok') is True
+          and os.path.isfile(os.path.join(tmp, 'deck_check_cli.json')), ck.stdout[:200])
+    ck2 = run([PAPER_PPT, '--check-deck', '--pptx', os.path.join(tmp, 'nope.pptx')], cwd=tmp)
+    try:
+        ck2_json = json.loads(ck2.stdout.strip().splitlines()[-1])
+    except Exception:
+        ck2_json = {}
+    check('checkdeck.cli-missing-deck', ck2.returncode == 1
+          and ck2_json.get('code') == 'DECK_UNREADABLE', ck2.stdout[:160])
 
 
 def t_determinism(tmp, d, pdf, tpl, wo, out, r1):
@@ -444,13 +791,14 @@ def t_plan(tmp, meta):
     os.makedirs(d)
     pdf, tpl, wo = os.path.join(tmp, 'en', 'paper.pdf'), os.path.join(tmp, 'en', 'template.pptx'), os.path.join(tmp, 'en', 'case.json')
 
-    def go(name, mutate=None):
+    def go(name, mutate=None, wo_path=None, extra=()):
         plan = plan_base(meta['fig_bbox'])
         if mutate:
             mutate(plan)
         pp = write_json(os.path.join(d, 'plan_%s.json' % name), plan)
         out = os.path.join(d, 'out_' + name)
-        p, r = build(d, pdf, tpl, wo, out, case_id='plan-' + name, plan=pp)
+        p, r = build(d, pdf, tpl, wo_path or wo, out, case_id='plan-' + name, plan=pp,
+                     extra=extra)
         return p, r, out
 
     p, r, out = go('good')
@@ -473,6 +821,34 @@ def t_plan(tmp, meta):
     check('plan.no-overflow-flags', not r['compliance_checks']['text_overflow'] and not r['compliance_checks']['overflow'],
           (r['compliance_checks']['text_overflow'], r['compliance_checks']['overflow']))
     check('plan.template-identical', r['compliance_checks']['template_parts_identical'] is True)
+    check('plan.ooxml-ok', (r.get('ooxml_check') or {}).get('ok') is True
+          and r['compliance_checks'].get('ooxml_ok') is True, r.get('ooxml_check'))
+    dc = r.get('deck_check') or {}
+    check('plan.topic-titles-flagged',
+          dc.get('story_ok') is False and any(t.get('title') == 'Limitations'
+                                              for t in (dc.get('topic_titles') or []))
+          and any(t.get('title', '').startswith('Methods:') for t in (dc.get('weak_titles') or []))
+          and 'TOPIC_TITLE' in notice_codes(r),
+          (dc.get('topic_titles'), dc.get('weak_titles'), notice_codes(r)))
+    check('plan.evidence-map-all-verified',
+          (r.get('evidence_map_summary') or {}).get('points') == 5
+          and (r.get('evidence_map_summary') or {}).get('all_verified') is True,
+          r.get('evidence_map_summary'))
+    check('plan.fit-actions-recorded',
+          all(m.get('fit_action') for m in cm)
+          and r['compliance_checks'].get('fit_overflow_slides') == [],
+          [m.get('fit_action') for m in cm])
+    # --strict-titles turns the topic titles into an exception (default stays success)
+    p, r_strict, _ = go('strict', extra=['--strict-titles'])
+    check('plan.strict-titles-rejected', p.returncode == 0 and r_strict.get('status') == 'partial'
+          and 'TITLE_NOT_ACTION' in codes(r_strict), codes(r_strict))
+    # --verify replays the same inputs and compares deterministic outputs
+    p, r_ver, _ = go('verify', extra=['--verify'])
+    check('plan.verify-replay-ok', p.returncode == 0 and r_ver.get('status') == 'success'
+          and (r_ver.get('verify') or {}).get('ok') is True
+          and (r_ver.get('verify') or {}).get('mismatches') == []
+          and (r_ver.get('verify') or {}).get('replay_sha256') == r_ver.get('editable_source_sha256'),
+          r_ver.get('verify'))
     # geometry: lead-in bullets above the picture, caption below it, all inside the body box
     from pptx import Presentation
     prs = Presentation(os.path.join(out, 'presentation.pptx'))
@@ -544,6 +920,30 @@ def t_plan(tmp, meta):
     secs = [m['seconds'] for m in r['content_map']]
     check('plan.over-seconds-no-negative', r['status'] == 'success' and sum(secs) == SECS and all(s >= 0 for s in secs)
           and r['compliance_checks']['seconds_total'] == SECS and 'SECONDS_TOTAL' not in codes(r), (secs, codes(r)))
+
+    # --- overflow policy: shrink to floor -> flag; split only when a slide slot is free
+    def mutate_overflow(pl):
+        pl['slides'][1]['bullets'] = [
+            ('Long sentence about film removal at 450 nm under visible light ' * 4)[:150]] * 12
+    p, r, _ = go('overflow', mutate_overflow)
+    check('plan.overflow-at-floor-flagged',
+          p.returncode == 0 and r.get('status') == 'partial'
+          and 'TEXT_OVERFLOW_AT_MIN_PT' in codes(r)
+          and 2 in (r['compliance_checks'].get('fit_overflow_slides') or [])
+          and r['content_map'][1]['fit_action'] == 'overflow_at_min_pt_needs_split',
+          (codes(r), r['compliance_checks'].get('fit_overflow_slides'),
+           r['content_map'][1].get('fit_action')))
+    wo6 = workorder(os.path.join(d, 'wo6.json'), slide_count=6)
+    p, r, _ = go('overflow_split', mutate_overflow, wo_path=wo6)
+    splits = [e for e in (r.get('split_events') or []) if e.get('split_into', 1) > 1]
+    check('plan.overflow-split-uses-free-slot',
+          p.returncode == 0 and r.get('status') == 'success' and len(r.get('content_map') or []) == 6
+          and splits and splits[0].get('fit_action') == 'split_into_2'
+          and 'SLIDE_SPLIT_FOR_FIT' in notice_codes(r)
+          and r['compliance_checks'].get('slide_count_ok') is True
+          and r['compliance_checks'].get('seconds_total') == SECS,
+          (r.get('status'), len(r.get('content_map') or []), codes(r),
+           r.get('split_events'), notice_codes(r)))
 
 
 def t_failures(tmp):
@@ -748,35 +1148,47 @@ def t_skill_dir(tmp):
 
 
 def main():
+    deps_ok, deps_err = True, ''
     try:
         import pymupdf  # noqa: F401
         import pptx  # noqa: F401
     except Exception as e:
-        print('SKIPPED: fixtures need the skill dependencies (PyMuPDF, python-pptx): %s' % e)
-        return 0
+        deps_ok, deps_err = False, str(e)
     print('INFO python=%s pymupdf=%s python-pptx=%s soffice=%s' % (
-        sys.version.split()[0], getattr(pymupdf, '__version__', '?'), pptx.__version__,
+        sys.version.split()[0],
+        getattr(globals().get('pymupdf'), '__version__', 'absent' if not deps_ok else '?'),
+        getattr(globals().get('pptx'), '__version__', 'absent' if not deps_ok else '?'),
         shutil.which('soffice') or shutil.which('libreoffice') or 'absent'))
+    if not deps_ok:
+        print('SKIPPED integration groups: fixtures need PyMuPDF + python-pptx (%s); '
+              'running dependency-free groups only' % deps_err)
     snap0 = tree_snapshot(ROOT)
     tmp = tempfile.mkdtemp(prefix='paper_ppt_selftest_')
     try:
         t_skill_dir(tmp)
-        d, pdf, tpl, wo, out, meta, r1 = t_auto_en(tmp)
-        t_auto_zh(tmp)
-        t_deck_to_json(tmp, out)
-        t_determinism(tmp, d, pdf, tpl, wo, out, r1)
-        t_render(tmp, out)
-        t_plan(tmp, meta)
-        t_failures(tmp)
-        t_variants(tmp)
-        t_inspect(tmp)
+        t_pure(tmp)
+        if deps_ok:
+            d, pdf, tpl, wo, out, meta, r1 = t_auto_en(tmp)
+            t_auto_zh(tmp)
+            t_deck_to_json(tmp, out)
+            t_determinism(tmp, d, pdf, tpl, wo, out, r1)
+            t_render(tmp, out)
+            t_plan(tmp, meta)
+            t_failures(tmp)
+            t_variants(tmp)
+            t_inspect(tmp)
+        else:
+            SKIPPED.extend(['auto-en', 'auto-zh', 'deck-to-json', 'determinism', 'render',
+                            'plan', 'failures', 'variants', 'inspect'])
     finally:
         snap1 = tree_snapshot(ROOT)
         check('dir.skill-tree-unchanged-by-runs', snap0 == snap1,
               sorted(set(snap0) ^ set(snap1)) or [k for k in snap0 if snap0[k] != snap1.get(k)])
         shutil.rmtree(tmp, ignore_errors=True)
     failed = [n for n, ok, _ in RESULTS if not ok]
-    print('\nSUMMARY: %d checks, %d passed, %d failed' % (len(RESULTS), len(RESULTS) - len(failed), len(failed)))
+    print('\nSUMMARY: %d checks, %d passed, %d failed, %d skipped-groups%s' % (
+        len(RESULTS), len(RESULTS) - len(failed), len(failed), len(SKIPPED),
+        (' (' + ', '.join(SKIPPED) + ')') if SKIPPED else ''))
     if failed:
         print('FAILED: ' + ', '.join(failed))
     return 1 if failed else 0

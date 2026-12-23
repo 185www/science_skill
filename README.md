@@ -10,17 +10,21 @@
 
 | 目录（题目英文名） | challenge_id | 题目 | Skill name | 自测 |
 |---|---|---|---|---|
-| `research_data_cleaning_and_processing/` | `challenge-a0e888fa` | 科研数据清洗与处理 | `scientific-data-cleaning` | 125 断言，rc 0 |
-| `statistical_analysis_and_interpretation/` | `challenge-c0e1e220` | 统计分析与结果解读 | `auditable-statistical-analysis` | 133 断言，rc 0 |
-| `research_data_visualization/` | `challenge-9562cc8d` | 科研数据可视化 | `scientific-figure-pipeline` | 75 断言，rc 0 |
-| `multistep_scientific_data_analysis/` | `agent-6aefb2fd` | 科研多步骤数据分析 Skill | `multistep-data-analysis` | 103 断言，rc 0 |
-| `series_figures_asset_and_style_unification/` | `challenge-c6011c12` | 科研绘图·系列图素材与风格统一 | `scientific-series-unify` | 198 断言，rc 0 |
-| `figure_text_repair_and_bilingual_layout/` | `challenge-f2630d48` | 科研绘图·文字修正与中英双语排版 | `scientific-label-repair` | 127 断言，rc 0 |
-| `research_paper_to_academic_presentation/` | `ppt-c7b80f0d` | 论文转学术 PPT | `paper-to-academic-deck` | 111 断言，rc 0 |
-| `academic_presentation_generation_and_editing/` | `ppt-6ad93034` | 学术 PPT 生成与编辑 | `academic-slides-editor` | 102 断言，rc 0 |
-| `academic_presentation_template_and_layout_adaptation/` | `ppt-710fbc72` | 学术 PPT 模板与格式适配 | `academic-template-transfer` | 288 断言，rc 0 |
+| `research_data_cleaning_and_processing/` | `challenge-a0e888fa` | 科研数据清洗与处理 | `scientific-data-cleaning` | 206 断言，rc 0 |
+| `statistical_analysis_and_interpretation/` | `challenge-c0e1e220` | 统计分析与结果解读 | `auditable-statistical-analysis` | 159 断言，rc 0 |
+| `research_data_visualization/` | `challenge-9562cc8d` | 科研数据可视化 | `scientific-figure-pipeline` | 88 断言，rc 0 |
+| `multistep_scientific_data_analysis/` | `agent-6aefb2fd` | 科研多步骤数据分析 Skill | `multistep-data-analysis` | 129 断言，rc 0 |
+| `series_figures_asset_and_style_unification/` | `challenge-c6011c12` | 科研绘图·系列图素材与风格统一 | `scientific-series-unify` | 261 断言，rc 0 |
+| `figure_text_repair_and_bilingual_layout/` | `challenge-f2630d48` | 科研绘图·文字修正与中英双语排版 | `scientific-label-repair` | 153 断言，rc 0 |
+| `research_paper_to_academic_presentation/` | `ppt-c7b80f0d` | 论文转学术 PPT | `paper-to-academic-deck` | 156 断言，rc 0 |
+| `academic_presentation_generation_and_editing/` | `ppt-6ad93034` | 学术 PPT 生成与编辑 | `academic-slides-editor` | 113 通过 + 4 跳过，rc 0 |
+| `academic_presentation_template_and_layout_adaptation/` | `ppt-710fbc72` | 学术 PPT 模板与格式适配 | `academic-template-transfer` | 326 断言，rc 0 |
 
-合计 **1262 条自测断言全部通过**（独立复跑）。每个目录的 `VALIDATION.md` 记录了本地合成样例、命令、实测数字和未验证边界；`GITHUB_URL.txt` 指向本仓库中对应题目的目录，满足 GitHub 公开链接的加分项。
+合计 **1591 条自测断言通过**（独立复跑；另有 4 条在 LibreOffice 可用时按设计跳过）。每个目录的 `VALIDATION.md` 记录了本地合成样例、命令、实测数字和未验证边界；`GITHUB_URL.txt` 指向本仓库中对应题目的目录，满足 GitHub 公开链接的加分项。
+
+## R8 第二轮改版要点
+
+按 `docs/github_research_round2.md` 的借鉴点在 9 个 Skill 中补充：`--verify` 重放与哈希比对、契约别名与未映射必填键失败、早期 `partial` 骨架、单源数字/审计账本（清洗 change_log/quality_report、统计 analysis_plan/assumptions、多步骤 steps.jsonl、可视化 qa.json/glyph_coverage）、模板填充契约 `template_spec.json`、action title/ghost-deck 检查、编辑范围 `edit_scope.json`/差异报告、样式 lint 与复用治理。每题细节见各自 `SUBMISSION.md` 的「版本变更（R8）」与 `VALIDATION.md`。
 
 ## 每个目录里有什么
 

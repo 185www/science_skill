@@ -4,8 +4,18 @@
 Reads one or more delimited tables (CSV/TSV/PSV/TXT) or read-only SQLite
 tables (``--table t1,t2``) plus a JSON dictionary of value codes and metric
 unit/range rules, merges all sources into one cleaning pipeline and writes
-clean.csv, audit.json, quality.json, rules.json, report.md, result.json and
-a byte-identical copy of this script. output_contract values accept plain
+clean.csv, audit.json, quality.json, quality_report.json, change_log.csv,
+field_issues.csv, rules.json, report.md, result.json and a byte-identical
+copy of this script. An early partial result.json skeleton is written before
+cleaning starts and is replaced by the final result or by the structured
+failed result; exit codes are 0 = cleaned table produced (ok/partial),
+1 = nothing produced to verify, 2 = invalid input/structure or --verify
+replay mismatch. --verify replays the same cleaning into a temporary
+directory and compares SHA-256 of every deliverable plus every result.json
+key; a mismatch rewrites result.json with status failed and stage verify.
+Rows whose token, indicator or unit cannot be adjudicated from the dictionary
+stay action invalid, keep their original value in audit.json raw, and are
+listed in manual_review. output_contract values accept plain
 strings and {"type": "path", "value": ...} objects (plus file/artifact type
 aliases and {"path": ...}) with documented key aliases, name/extension-based
 role fallback, extra-path copies and a configurable success status; non-path
@@ -36,6 +46,7 @@ import os
 import re
 import shutil
 import sqlite3
+import tempfile
 import unicodedata
 import urllib.parse
 from collections import Counter, OrderedDict
@@ -47,7 +58,7 @@ try:
 except (OverflowError, ValueError):
     pass
 
-VERSION = '3.3.0'
+VERSION = '3.4.0'
 ACTIONS = ['keep', 'duplicate', 'conflict', 'missing', 'censored', 'invalid', 'range']
 WS_CHARS = ' \t\r\n\x0b\x0c\xa0\u3000\ufeff\u200b\u200c\u200d'
 TEXT_SUFFIXES = ('.csv', '.tsv', '.txt', '.psv')
@@ -66,8 +77,8 @@ HEUR_VALUE_GAP = Decimal('0.15')
 HEUR_VALUE_MIN = Decimal('0.65')
 HEUR_UNIT_GAP = Decimal('0.30')
 HEUR_METRIC_GAP = Decimal('0.15')
-CONTRACT_ROLES = OrderedDict([('clean_data', ('clean_data', 'cleaned', 'cleaned_table', 'clean_csv', 'data', 'output_table')), ('audit', ('audit', 'row_audit', 'row_evidence', 'provenance', 'changes')), ('qc', ('qc', 'quality', 'quality_report', 'summary', 'counts')), ('code', ('code', 'script', 'clean_script', 'pipeline')), ('rules', ('rules', 'rules_json', 'config')), ('report', ('report', 'report_md', 'markdown_report'))])
-DEFAULT_PATHS = OrderedDict([('clean_data', 'clean.csv'), ('audit', 'audit.json'), ('qc', 'quality.json'), ('code', 'clean.py'), ('rules', 'rules.json'), ('report', 'report.md')])
+CONTRACT_ROLES = OrderedDict([('clean_data', ('clean_data', 'cleaned', 'cleaned_table', 'clean_csv', 'data', 'output_table')), ('audit', ('audit', 'row_audit', 'row_evidence', 'provenance', 'changes')), ('qc', ('qc', 'quality', 'quality_json', 'qc_json', 'summary', 'counts')), ('quality_report', ('quality_report', 'quality_report_json', 'quality_summary')), ('change_log', ('change_log', 'changelog', 'changes_log', 'cell_changes')), ('field_issues', ('field_issues', 'field_issue', 'field_issues_csv', 'issue_list')), ('code', ('code', 'script', 'clean_script', 'pipeline')), ('rules', ('rules', 'rules_json', 'config')), ('report', ('report', 'report_md', 'markdown_report'))])
+DEFAULT_PATHS = OrderedDict([('clean_data', 'clean.csv'), ('audit', 'audit.json'), ('qc', 'quality.json'), ('quality_report', 'quality_report.json'), ('change_log', 'change_log.csv'), ('field_issues', 'field_issues.csv'), ('code', 'clean.py'), ('rules', 'rules.json'), ('report', 'report.md')])
 _ALIAS_TO_ROLE = {}
 for _role, _aliases in CONTRACT_ROLES.items():
     for _a in _aliases:
@@ -929,8 +940,17 @@ def resolve_contract(case, success_status, out_dir=None):
     extra_copies = OrderedDict()
     materialized = set()
     assigned = {}
+    required_keys = []
+    for src in (case.get('required_keys'), case.get('required_output_keys'), case.get('required_contract_keys'), case.get('required_outputs'), (contract or {}).get('required'), (contract or {}).get('required_keys')):
+        if isinstance(src, str):
+            required_keys.append(src)
+        elif isinstance(src, (list, tuple)):
+            required_keys.extend((str(x) for x in src if isinstance(x, str)))
     for key, spec in (contract or {}).items():
-        if key == 'status':
+        if isinstance(spec, dict) and spec.get('required') is True:
+            required_keys.append(str(key))
+    for key, spec in (contract or {}).items():
+        if key in ('status', 'required', 'required_keys'):
             continue
         key_s = str(key)
         role = _ALIAS_TO_ROLE.get(key) or _ALIAS_TO_ROLE.get(key_s.casefold())
@@ -1011,6 +1031,13 @@ def resolve_contract(case, success_status, out_dir=None):
     values = list(paths.values()) + list(extra_copies.keys()) + ['result.json']
     if len(set(values)) != len(values):
         die('output_contract paths collide: %r (extra copies %r)' % (dict(paths), dict(extra_copies)))
+    unresolved_required = []
+    for key in dict.fromkeys(required_keys):
+        planned = result_fields.get(key)
+        if not (isinstance(planned, str) and planned in materialized):
+            unresolved_required.append(key)
+    if unresolved_required:
+        die('required output_contract key(s) could not be materialized: %s; give each required key a valid relative path (or a documented role alias) that resolves to a file written under --out, or remove it from the required list' % ', '.join((repr(k) for k in unresolved_required)))
     return (paths, result_fields, warnings, unmaterialized, extra_copies, materialized)
 
 
@@ -1167,6 +1194,144 @@ def build_counts(audit_rows):
     return OrderedDict(((a, c.get(a, 0)) for a in ACTIONS))
 
 
+def token_is_ambiguous(tok):
+    """True when a non-numeric value token has no explicit code semantics.
+
+    Explicit invalid tokens ('bad', 'error', 'invalid', '非法', ...) are clear
+    invalid values; anything else (e.g. '???', 'trace', '1,2,3') is recorded in
+    manual_review instead of being silently rewritten.
+    """
+    base, compact = label_tokens(tok)
+    if not base:
+        return False
+    if any((t in base or t.replace(' ', '') in compact for t in INVALID_TOKENS)):
+        return False
+    return True
+
+
+ISSUE_SPECS = [
+    ('station', 'missing', 'missing.station'),
+    ('station', 'trimmed', 'normalize.station_trim'),
+    ('station', 'near_duplicate_variant', 'dedupe.near_duplicate_key'),
+    ('indicator', 'missing', 'missing.indicator'),
+    ('indicator', 'unknown_metric', 'invalid.metric'),
+    ('indicator', 'canonicalized', 'normalize.indicator'),
+    ('value', 'missing', 'code.missing'),
+    ('value', 'censored', 'code.censored'),
+    ('value', 'unparsable', 'invalid.value'),
+    ('value', 'dictionary_unmapped_code', 'code.dictionary.unmapped'),
+    ('value', 'value_rewritten', 'convert.value'),
+    ('value', 'out_of_range', 'range.closed'),
+    ('value', 'duplicate', 'duplicate'),
+    ('value', 'conflict', 'conflict'),
+    ('value', 'manual_review', 'manual_review'),
+    ('unit', 'missing', 'invalid.unit_missing'),
+    ('unit', 'unknown_unit', 'invalid.unit'),
+    ('unit', 'converted', 'convert.unit'),
+    ('row', 'kept_in_clean', 'keep.first'),
+    ('row', 'excluded_from_clean', 'exclude.*'),
+]
+
+
+def build_change_log(audit_rows):
+    """Cell-level evidence: row, column, old value, new value, rule id, action."""
+    entries = []
+    for r in audit_rows:
+        raw = r.get('raw') or {}
+        action = r.get('action')
+        if raw.get('station') != r.get('station_clean') and r.get('station_clean') is not None:
+            entries.append(OrderedDict([('row', r['row']), ('column', 'station'), ('old_value', raw.get('station')), ('new_value', r.get('station_clean')), ('rule_id', 'normalize.station_trim'), ('action', action)]))
+        if raw.get('indicator') is not None and strip_ws(raw.get('indicator')) != r.get('indicator_clean'):
+            entries.append(OrderedDict([('row', r['row']), ('column', 'indicator'), ('old_value', raw.get('indicator')), ('new_value', r.get('indicator_clean')), ('rule_id', 'normalize.indicator'), ('action', action)]))
+        if r.get('clean_value') is not None and raw.get('value') != r.get('clean_value'):
+            entries.append(OrderedDict([('row', r['row']), ('column', 'value'), ('old_value', raw.get('value')), ('new_value', r.get('clean_value')), ('rule_id', 'convert.value'), ('action', action)]))
+        if r.get('clean_unit') is not None and unicodedata.normalize('NFKC', str(raw.get('unit') or '')).strip(WS_CHARS).casefold() != unicodedata.normalize('NFKC', str(r.get('clean_unit'))).strip(WS_CHARS).casefold():
+            entries.append(OrderedDict([('row', r['row']), ('column', 'unit'), ('old_value', raw.get('unit')), ('new_value', r.get('clean_unit')), ('rule_id', 'convert.unit'), ('action', action)]))
+        if action != 'keep':
+            entries.append(OrderedDict([('row', r['row']), ('column', 'row'), ('old_value', raw.get('value')), ('new_value', ''), ('rule_id', 'exclude.%s' % action), ('action', action)]))
+    return entries
+
+
+def build_field_issues(audit_rows, near_duplicate_keys, manual_review_rows):
+    total = len(audit_rows)
+    buckets = OrderedDict(((f, i, rid), []) for f, i, rid in ISSUE_SPECS)
+    for r in audit_rows:
+        raw = r.get('raw') or {}
+        action = r.get('action')
+        rule = r.get('rule_id') or ''
+        if action == 'missing' and rule == 'missing.station':
+            buckets[('station', 'missing', 'missing.station')].append(r['row'])
+        if action == 'missing' and rule == 'missing.indicator':
+            buckets[('indicator', 'missing', 'missing.indicator')].append(r['row'])
+        if action == 'missing' and rule not in ('missing.station', 'missing.indicator'):
+            buckets[('value', 'missing', 'code.missing')].append(r['row'])
+        if raw.get('station') != r.get('station_clean') and r.get('station_clean') is not None:
+            buckets[('station', 'trimmed', 'normalize.station_trim')].append(r['row'])
+        if raw.get('indicator') is not None and strip_ws(raw.get('indicator')) != r.get('indicator_clean'):
+            buckets[('indicator', 'canonicalized', 'normalize.indicator')].append(r['row'])
+        if action == 'censored':
+            buckets[('value', 'censored', 'code.censored')].append(r['row'])
+        if rule == 'invalid.value':
+            buckets[('value', 'unparsable', 'invalid.value')].append(r['row'])
+        if rule == 'invalid.metric':
+            buckets[('indicator', 'unknown_metric', 'invalid.metric')].append(r['row'])
+        if 'unmapped' in str(r.get('reason') or '').casefold() or r.get('unmapped_code'):
+            buckets[('value', 'dictionary_unmapped_code', 'code.dictionary.unmapped')].append(r['row'])
+        if r.get('clean_value') is not None and raw.get('value') != r.get('clean_value'):
+            buckets[('value', 'value_rewritten', 'convert.value')].append(r['row'])
+        if action == 'range':
+            buckets[('value', 'out_of_range', 'range.closed')].append(r['row'])
+        if action == 'duplicate':
+            buckets[('value', 'duplicate', 'duplicate')].append(r['row'])
+        if action == 'conflict':
+            buckets[('value', 'conflict', 'conflict')].append(r['row'])
+        if r.get('needs_review'):
+            buckets[('value', 'manual_review', 'manual_review')].append(r['row'])
+        if rule == 'invalid.unit_missing':
+            buckets[('unit', 'missing', 'invalid.unit_missing')].append(r['row'])
+        if rule == 'invalid.unit':
+            buckets[('unit', 'unknown_unit', 'invalid.unit')].append(r['row'])
+        if r.get('clean_unit') is not None and unicodedata.normalize('NFKC', str(raw.get('unit') or '')).strip(WS_CHARS).casefold() != unicodedata.normalize('NFKC', str(r.get('clean_unit'))).strip(WS_CHARS).casefold():
+            buckets[('unit', 'converted', 'convert.unit')].append(r['row'])
+        if action == 'keep':
+            buckets[('row', 'kept_in_clean', 'keep.first')].append(r['row'])
+        else:
+            buckets[('row', 'excluded_from_clean', 'exclude.*')].append(r['row'])
+    by_row = {r['row']: r for r in audit_rows}
+    for item in near_duplicate_keys or []:
+        for rownum in item.get('rows', []):
+            if rownum in by_row:
+                buckets[('station', 'near_duplicate_variant', 'dedupe.near_duplicate_key')].append(rownum)
+    rows = []
+    for (field, issue, rid), rownums in buckets.items():
+        rownums = sorted(set(rownums))
+        frac = (Decimal(len(rownums)) / Decimal(total)) if total else Decimal(0)
+        rows.append(OrderedDict([('field', field), ('issue', issue), ('count', len(rownums)), ('row_fraction', '%.4f' % frac), ('example_rows', ';'.join((str(x) for x in rownums[:10]))), ('rule_id', rid)]))
+    return rows
+
+
+def write_partial_skeleton(out_dir, case_id, result_fields, inputs=None):
+    """Fail-open skeleton: a readable partial result.json before the cleaning run.
+
+    It is overwritten by the final result.json (ok/partial) or by the structured
+    failed result.json; it only exists so a truncated run leaves honest state.
+    """
+    result = OrderedDict()
+    result['case_id'] = case_id
+    result['status'] = 'partial'
+    result['stage'] = 'starting'
+    result['warnings'] = ['Early partial skeleton written before cleaning finished; contract path fields are null until the files exist.']
+    result['limitations'] = ['Run in progress: this is the early partial result skeleton; a completed run rewrites result.json with the final status and written paths, and a hard failure rewrites it with status failed.']
+    for key in result_fields or {}:
+        result[key] = None
+    result['inputs'] = inputs or OrderedDict([('data_file', None), ('data_sha256', None), ('dictionary_file', None), ('dictionary_sha256', None)])
+    result['script_version'] = VERSION
+    try:
+        write_json(Path(out_dir) / 'result.json', result)
+    except OSError:
+        pass
+
+
 def rows_consistent(audit_rows, clean_records):
     """True when every keep row and every clean.csv row agree one-to-one."""
     keep = [r for r in audit_rows if r.get('action') == 'keep']
@@ -1217,6 +1382,23 @@ def verify_outputs(out_dir, paths, extra_copies, result_fields, materialized, ca
     result = read_json(out_dir / 'result.json')
     rows = audit_obj.get('rows') or []
     counts = quality.get('counts') or {}
+    if 'quality_report' in paths:
+        try:
+            qr = read_json(out_dir / paths['quality_report'])
+        except HardFailure as exc:
+            die('verify failed: quality_report.json unreadable (%s)' % exc)
+        if not isinstance(qr, dict) or not all((isinstance(a, dict) and a.get('passed') is True for a in qr.get('assertions', []))):
+            die('verify failed: quality_report.json assertions missing or not all passed')
+        if qr.get('counts') != counts:
+            die('verify failed: quality_report.json counts differ from quality.json counts')
+        if qr.get('status') != status:
+            die('verify failed: quality_report.json status %r != %r' % (qr.get('status'), status))
+    for role, header in (('change_log', ['row', 'column', 'old_value', 'new_value', 'rule_id', 'action']), ('field_issues', ['field', 'issue', 'count', 'row_fraction', 'example_rows', 'rule_id'])):
+        if role in paths:
+            with open(out_dir / paths[role], encoding='utf-8', newline='') as fh:
+                got = next(csv.reader(fh), None)
+            if got != header:
+                die('verify failed: %s header %r != %r' % (role, got, header))
     if result.get('case_id') != case_id:
         die('verify failed: case_id mismatch')
     if result.get('status') != status or quality.get('status') not in (None, status):
@@ -1287,6 +1469,7 @@ def write_failure_result(message):
     result = OrderedDict()
     result['case_id'] = ctx.get('case_id')
     result['status'] = 'failed'
+    result['stage'] = 'failed'
     result['error'] = str(message)
     result['warnings'] = list(ctx.get('warnings') or [])
     result['limitations'] = ['Hard failure: the cleaning pipeline could not complete; no cleaned outputs were produced for this case.', 'No input file was modified.']
@@ -1338,6 +1521,7 @@ def clean_case(input_arg, out_arg, dict_arg=None, case_arg=None, args=None):
     success_status = success_status_from_case(case, getattr(args, 'success_status', None), taskmd_status)
     paths, result_fields, contract_warnings, unmaterialized, extra_copies, materialized = resolve_contract(case, success_status, out_dir)
     _FAILURE.update(paths=dict(paths), result_fields=dict(result_fields), warnings=list(contract_warnings), extra_copies=dict(extra_copies), materialized=set(materialized))
+    write_partial_skeleton(out_dir, _FAILURE.get('case_id'), result_fields, _FAILURE.get('inputs'))
     for spec in specs:
         sp = Path(spec)
         if not sp.exists():
@@ -1369,6 +1553,7 @@ def clean_case(input_arg, out_arg, dict_arg=None, case_arg=None, args=None):
     _FAILURE['inputs']['dictionary_file'] = dict_name
     _FAILURE['inputs']['dictionary_sha256'] = dict_hash
     code_map, metric_map, _dict_raw, unmapped_codes, probe_tokens = parse_dictionary(dict_obj, dict_name)
+    unmapped_code_tokens = {normalize_label(u['code']) for u in unmapped_codes if u.get('code') is not None}
     data_paths = []
     dir_warnings = []
     for spec in specs:
@@ -1385,7 +1570,9 @@ def clean_case(input_arg, out_arg, dict_arg=None, case_arg=None, args=None):
     data_hash = file_hashes[data_path]
     _FAILURE['inputs'].update(data_file=data_path.name, data_sha256=data_hash, data_files=[f.name for f in data_paths], data_sha256_all=list(file_hashes.values()))
     case_id = str(case.get('case_id') or data_path.stem)
-    _FAILURE['case_id'] = case_id
+    if str(_FAILURE.get('case_id')) != case_id:
+        _FAILURE['case_id'] = case_id
+        write_partial_skeleton(out_dir, case_id, result_fields, _FAILURE.get('inputs'))
     table_args = [t.strip() for t in str(getattr(args, 'table', '') or '').split(',') if t.strip()]
     units = []
     source_meta = OrderedDict()
@@ -1435,6 +1622,7 @@ def clean_case(input_arg, out_arg, dict_arg=None, case_arg=None, args=None):
         return row[i] if i < len(row) else ''
     audit_rows = []
     candidates = []
+    manual_review = []
     for row_no, (origin, row) in enumerate(merged_rows, start=1):
         rownum = row_no
         raw_vals = OrderedDict(((k, cell(row, j)) for k, j in zip(raw_keys, raw_idx)))
@@ -1449,31 +1637,45 @@ def clean_case(input_arg, out_arg, dict_arg=None, case_arg=None, args=None):
         if keep_extra:
             rec['extras'] = [cell(row, j) for j in extra_idx]
         if not station:
-            rec['action'], rec['reason'] = 'missing', 'missing station identifier'
+            rec['action'], rec['reason'], rec['rule_id'] = 'missing', 'missing station identifier', 'missing.station'
         elif not ind_clean:
-            rec['action'], rec['reason'] = 'missing', 'missing indicator'
+            rec['action'], rec['reason'], rec['rule_id'] = 'missing', 'missing indicator', 'missing.indicator'
         else:
             action, reason = lookup_code(value_raw, code_map)
             zero_label_reason = None
             if action is not None and action != 'zero':
                 rec['action'] = action
                 rec['reason'] = reason
+                rec['rule_id'] = ('code.dictionary.unmapped' if normalize_label(value_raw) in unmapped_code_tokens else 'code.dictionary.%s' % action) if str(reason or '').startswith('dictionary code') else 'code.default.%s' % action
+                if action == 'invalid' and normalize_label(value_raw) in unmapped_code_tokens:
+                    rec['needs_review'] = True
+                    rec['unmapped_code'] = True
+                    manual_review.append(OrderedDict([('row', rownum), ('column', 'value'), ('raw_value', value_raw), ('rule_id', 'code.dictionary.unmapped'), ('action', action), ('reason', 'value token matches a dictionary code whose label could not be mapped to missing/censored/invalid/zero semantics; original value preserved in audit.json raw, row excluded from clean.csv')]))
             else:
                 dec_raw = Decimal(0) if action == 'zero' else parse_decimal_text(value_raw)
                 zero_label_reason = reason if action == 'zero' else None
                 if dec_raw is None:
-                    rec['action'], rec['reason'] = 'invalid', 'unparseable numeric value: %r' % value_raw
+                    rec['action'], rec['reason'], rec['rule_id'] = 'invalid', 'unparseable numeric value: %r' % value_raw, 'invalid.value'
+                    if token_is_ambiguous(value_raw) and normalize_label(value_raw) not in unmapped_code_tokens:
+                        rec['needs_review'] = True
+                        manual_review.append(OrderedDict([('row', rownum), ('column', 'value'), ('raw_value', value_raw), ('rule_id', 'invalid.value'), ('action', 'invalid'), ('reason', 'value token is neither numeric nor a recognised missing/censored/invalid code; original value preserved in audit.json raw, row excluded from clean.csv (manual confirmation required)')]))
                 elif normalize_label(ind_clean) not in metric_lookup:
-                    rec['action'], rec['reason'] = 'invalid', 'indicator %r not defined in units.json metrics' % ind_clean
+                    rec['action'], rec['reason'], rec['rule_id'] = 'invalid', 'indicator %r not defined in units.json metrics' % ind_clean, 'invalid.metric'
+                    rec['needs_review'] = True
+                    manual_review.append(OrderedDict([('row', rownum), ('column', 'indicator'), ('raw_value', raw_vals[mapping['indicator']]), ('rule_id', 'invalid.metric'), ('action', 'invalid'), ('reason', 'indicator is not defined in the dictionary metrics; original value preserved, row excluded from clean.csv (manual confirmation required)')]))
                 else:
                     cfg = metric_map[canon_ind]
                     unit_tok = strip_ws(unit_raw)
                     unit_tok_n = unicodedata.normalize('NFKC', unit_tok).casefold() if unit_tok else ''
                     unit_key = unit_tok if unit_tok in cfg['scale'] else next((u for u in cfg['scale'] if unicodedata.normalize('NFKC', u).strip(WS_CHARS).casefold() == unit_tok_n), None)
                     if not unit_tok:
-                        rec['action'], rec['reason'] = 'invalid', 'missing unit'
+                        rec['action'], rec['reason'], rec['rule_id'] = 'invalid', 'missing unit', 'invalid.unit_missing'
+                        rec['needs_review'] = True
+                        manual_review.append(OrderedDict([('row', rownum), ('column', 'unit'), ('raw_value', unit_raw), ('rule_id', 'invalid.unit_missing'), ('action', 'invalid'), ('reason', 'unit is empty; original value preserved, row excluded from clean.csv (manual confirmation required)')]))
                     elif unit_key is None:
-                        rec['action'], rec['reason'] = 'invalid', 'unit %r not in scale table for %s (%r)' % (unit_tok, canon_ind, list(cfg['scale']))
+                        rec['action'], rec['reason'], rec['rule_id'] = 'invalid', 'unit %r not in scale table for %s (%r)' % (unit_tok, canon_ind, list(cfg['scale'])), 'invalid.unit'
+                        rec['needs_review'] = True
+                        manual_review.append(OrderedDict([('row', rownum), ('column', 'unit'), ('raw_value', unit_raw), ('rule_id', 'invalid.unit'), ('action', 'invalid'), ('reason', 'unit is not in the dictionary scale table; original value preserved, row excluded from clean.csv (manual confirmation required)')]))
                     else:
                         sc = cfg['scale'][unit_key]
                         converted = convert_decimal(dec_raw, sc['factor'], sc['offset'])
@@ -1486,9 +1688,9 @@ def clean_case(input_arg, out_arg, dict_arg=None, case_arg=None, args=None):
                         rec['clean_unit'] = canonical
                         rec['clean_value'] = fmt_value(converted)
                         if not in_range:
-                            rec['action'], rec['reason'] = 'range', 'converted value %s %s outside inclusive range [%s, %s]' % (fmt_value(converted), canonical, fmt_value(bounds[0]) if bounds[0] is not None else '-inf', fmt_value(bounds[1]) if bounds[1] is not None else '+inf')
+                            rec['action'], rec['reason'], rec['rule_id'] = 'range', 'converted value %s %s outside inclusive range [%s, %s]' % (fmt_value(converted), canonical, fmt_value(bounds[0]) if bounds[0] is not None else '-inf', fmt_value(bounds[1]) if bounds[1] is not None else '+inf'), 'range.closed'
                         else:
-                            rec['action'], rec['reason'] = 'candidate', ('valid candidate (%s)' % zero_label_reason if zero_label_reason else 'valid candidate')
+                            rec['action'], rec['reason'], rec['rule_id'] = 'candidate', ('valid candidate (%s)' % zero_label_reason if zero_label_reason else 'valid candidate'), 'keep.first'
                             candidates.append({'row': rownum, 'rec': rec, 'key': (station_group_key(station, exact_case), canon_ind), 'value': converted, 'unit': canonical})
         audit_rows.append(rec)
     by_key = OrderedDict()
@@ -1502,16 +1704,16 @@ def clean_case(input_arg, out_arg, dict_arg=None, case_arg=None, args=None):
         variants = list(dict.fromkeys((it['rec']['station_clean'] for it in items)))
         if len(distinct) == 1:
             first = items[0]
-            first['rec']['action'], first['rec']['reason'] = 'keep', 'first valid value for key (station, indicator)'
+            first['rec']['action'], first['rec']['reason'], first['rec']['rule_id'] = 'keep', 'first valid value for key (station, indicator)', 'keep.first'
             clean_records.append({'row': first['row'], 'station': first['rec']['station_clean'], 'indicator': key[1], 'value': first['rec']['clean_value'], 'unit': first['unit'], 'extras': list(first['rec'].get('extras', []))})
             if len(items) > 1:
                 duplicate_keys.append({'station': first['rec']['station_clean'], 'station_key': key[0], 'station_variants': variants, 'near_duplicate': len(variants) > 1, 'indicator': key[1], 'rows': [it['row'] for it in items], 'value': first['rec']['clean_value'], 'unit': first['unit']})
             for it in items[1:]:
-                it['rec']['action'], it['rec']['reason'] = 'duplicate', 'numerically equal valid value for same key; first kept at row %d' % first['row']
+                it['rec']['action'], it['rec']['reason'], it['rec']['rule_id'] = 'duplicate', 'numerically equal valid value for same key; first kept at row %d' % first['row'], 'duplicate'
         else:
             conflicts.append({'station': items[0]['rec']['station_clean'], 'station_key': key[0], 'station_variants': variants, 'indicator': key[1], 'rows': [it['row'] for it in items], 'values': [it['rec']['clean_value'] for it in items], 'units': [it['unit'] for it in items]})
             for it in items:
-                it['rec']['action'], it['rec']['reason'] = 'conflict', 'same key has %d distinct valid canonical values; all valid rows marked conflict' % len(distinct)
+                it['rec']['action'], it['rec']['reason'], it['rec']['rule_id'] = 'conflict', 'same key has %d distinct valid canonical values; all valid rows marked conflict' % len(distinct), 'conflict'
     near_dup_keys = []
     if not exact_case:
         for key, items in by_key.items():
@@ -1574,19 +1776,24 @@ def clean_case(input_arg, out_arg, dict_arg=None, case_arg=None, args=None):
     rules_obj['duplicate_conflict'] = 'Only valid (parsed, known unit/metric, in-range) rows participate. Rows are grouped by (station key, canonical indicator); the station key strips whitespace (incl. full-width/zero-width), NFKC-normalises and casefolds by default, so case/width/whitespace near-duplicate stations share one key (--exact-station-case disables this). Numerically equal canonical values for the same key keep the first row; later rows are duplicate. Multiple distinct canonical values for the same key mark every valid row of that key conflict. Non-valid rows keep their own action. With multiple input files/tables every row shares one global key space, so cross-file duplicates and conflicts are detected exactly as within one table.'
     rules_obj['range_policy'] = 'Closed inclusive interval after conversion; out-of-range values are action range and excluded from clean.csv.'
     rules_obj['imputation'] = 'none'
-    rules_obj['status_policy'] = "the success value (default 'ok', configurable via case.json success_status / completion_status / output_contract.status or --success-status) when the run completed normally; 'partial' when every data row was invalid, when dictionary code labels could not be mapped, or when path-valued output_contract keys could not be materialized (including URL values, which are data rather than local paths). Non-path literal output_contract values are preserved verbatim in result.json. result.json status, report.md status and quality.json status share one value. Hard failures write result.json with status 'failed' and exit 2; a verify failure after a completed run appends verify_error and never overwrites the honest status."
+    rules_obj['status_policy'] = "the success value (default 'ok', configurable via case.json success_status / completion_status / output_contract.status or --success-status) when the run completed normally; 'partial' when every data row was invalid, when dictionary code labels could not be mapped, or when path-valued output_contract keys could not be materialized (including URL values, which are data rather than local paths). Non-path literal output_contract values are preserved verbatim in result.json. result.json status, report.md status and quality.json status share one value. Hard failures write result.json with status 'failed', stage 'failed' and exit 2; a post-write self-check failure after a completed run appends verify_error and never overwrites the honest status. The optional --verify replay mode is separate: on SHA-256 mismatch it rewrites result.json with status 'failed' and stage 'verify' (exit 2)."
     rules_obj['action_definition'] = OrderedDict([('keep', 'first valid canonical value for a key with no conflicting valid value'), ('duplicate', 'additional valid row whose canonical value equals the first kept value'), ('conflict', 'valid row whose key has more than one distinct valid canonical value'), ('missing', 'empty/dictionary-mapped missing value or missing required identifier'), ('censored', 'left-censored code such as <DL; excluded, not imputed'), ('invalid', 'unparseable numeric, unknown indicator/unit, or invalid code mapping'), ('range', "converted value outside the metric's closed inclusive interval")])
-    outputs_rule = OrderedDict((('clean_csv', {'file': paths['clean_data'], 'encoding': 'utf-8', 'delimiter': 'comma', 'decimal': 'point', 'columns': ['station', 'indicator', 'value', 'unit'] + extra_cols, 'rows': counts['keep'], 'significant_digits': 'at least 10 or exact input precision'}), ('audit_json', {'file': paths['audit'], 'root_rows': 'rows', 'row_fields': ['row', 'raw', 'action', 'reason']}), ('quality_json', {'file': paths['qc'], 'root_counts': 'counts', 'actions': ACTIONS}), ('rules_json', {'file': paths['rules']}), ('code', {'file': paths['code']}), ('report_md', {'file': paths['report']})))
+    rules_obj['audit_trail'] = OrderedDict([('change_log', 'change_log.csv: one row per changed cell (row, column, old_value, new_value, rule_id, action) plus one exclusion row (column=row, rule_id=exclude.<action>) for every row not written to clean.csv'), ('field_issues', 'field_issues.csv: per-field issue counts (missing, censored, unparsable, out_of_range, duplicate, conflict, unit/metric problems, manual_review, converted, kept/excluded) with row_fraction, example rows and rule id; zero-count issues are still listed'), ('quality_report', 'quality_report.json: rule hit counts, retained/changed/excluded counts recomputed from the written clean.csv and audit rows, explicit assertions and a manifest (input/script SHA-256, version, options, no random seed)'), ('manual_review', 'rows whose value token, indicator or unit cannot be adjudicated from the dictionary stay action invalid with the original value preserved in audit.json raw and are listed in manual_review (result.json, audit.json, quality_report.json); no value is rewritten or imputed silently'), ('single_source', 'quality.json, quality_report.json and report.md take their counts from the same final audit rows; quality_report.json re-reads the written clean.csv and asserts equality instead of copying numbers')])
+    rules_obj['exit_codes'] = OrderedDict([('0', 'primary cleaned table produced (status ok or partial; limits are stated in limitations)'), ('1', 'nothing was produced to verify/deliver (e.g. --verify on an --out without a prior result.json): a structured result.json with status failed, stage verify is still written'), ('2', 'invalid input, ambiguous columns, unmapped required output_contract key, contract path collision, undecodable binary input or --verify replay mismatch; a structured result.json is always written first')])
+    rules_obj['verify_policy'] = '--verify replays the same cleaning from the same inputs into a temporary directory, compares the SHA-256 of every deliverable file and every result.json key; on mismatch result.json is rewritten with status failed, stage verify and verify.mismatches (exit 2), on success --out is left untouched (exit 0).'
+    outputs_rule = OrderedDict((('clean_csv', {'file': paths['clean_data'], 'encoding': 'utf-8', 'delimiter': 'comma', 'decimal': 'point', 'columns': ['station', 'indicator', 'value', 'unit'] + extra_cols, 'rows': counts['keep'], 'significant_digits': 'at least 10 or exact input precision'}), ('audit_json', {'file': paths['audit'], 'root_rows': 'rows', 'row_fields': ['row', 'raw', 'action', 'reason', 'rule_id']}), ('quality_json', {'file': paths['qc'], 'root_counts': 'counts', 'actions': ACTIONS}), ('quality_report_json', {'file': paths['quality_report'], 'root_assertions': 'assertions'}), ('change_log_csv', {'file': paths['change_log'], 'columns': ['row', 'column', 'old_value', 'new_value', 'rule_id', 'action']}), ('field_issues_csv', {'file': paths['field_issues'], 'columns': ['field', 'issue', 'count', 'row_fraction', 'example_rows', 'rule_id']}), ('rules_json', {'file': paths['rules']}), ('code', {'file': paths['code']}), ('report_md', {'file': paths['report']})))
     if extra_copies:
         outputs_rule['contract_alias_copies'] = OrderedDict(extra_copies)
     rules_obj['outputs'] = outputs_rule
+    change_log_entries = build_change_log(audit_rows)
+    field_issue_rows = build_field_issues(audit_rows, near_dup_keys, manual_review)
     audit_obj = OrderedDict()
     audit_obj['case_id'] = case_id
     audit_obj['source_snapshot'] = rules_obj['inputs']
-    audit_obj['rules'] = ['row = global 1-based data row across all merged inputs (first data row is 1)', 'raw preserves the four source field strings exactly as read', 'action is one of: ' + ', '.join(ACTIONS), 'valid rows deduplicated/conflict-checked by (station key, canonical indicator) after unit conversion (raw * factor + offset) and inclusive range check', 'station key = stripped whitespace + NFKC + casefold by default (--exact-station-case keeps exact spelling); station_clean keeps the original spelling of the row', 'source_file (and source_table for sqlite rows) records which merged input the row came from']
-    audit_obj.update(rows=audit_rows, counts=counts, conflicts=conflicts, duplicates=duplicate_keys, near_duplicate_keys=near_dup_keys)
+    audit_obj['rules'] = ['row = global 1-based data row across all merged inputs (first data row is 1)', 'raw preserves the four source field strings exactly as read', 'action is one of: ' + ', '.join(ACTIONS), 'rule_id names the rule that decided the action (see rules.json outputs and quality_report.json rules_hit)', 'valid rows deduplicated/conflict-checked by (station key, canonical indicator) after unit conversion (raw * factor + offset) and inclusive range check', 'station key = stripped whitespace + NFKC + casefold by default (--exact-station-case keeps exact spelling); station_clean keeps the original spelling of the row', 'source_file (and source_table for sqlite rows) records which merged input the row came from', 'rows with needs_review=true are listed in manual_review; their original values stay untouched and they are excluded from clean.csv']
+    audit_obj.update(rows=audit_rows, counts=counts, conflicts=conflicts, duplicates=duplicate_keys, near_duplicate_keys=near_dup_keys, manual_review=manual_review)
     quality = OrderedDict()
-    quality.update(case_id=case_id, total_rows=len(audit_rows), clean_rows=counts['keep'], counts=counts, action_order=ACTIONS, conflict_count=len(conflicts), duplicate_group_count=len(duplicate_keys), near_duplicate_key_count=len(near_dup_keys), source_snapshot=audit_obj['source_snapshot'])
+    quality.update(case_id=case_id, total_rows=len(audit_rows), clean_rows=counts['keep'], counts=counts, action_order=ACTIONS, conflict_count=len(conflicts), duplicate_group_count=len(duplicate_keys), near_duplicate_key_count=len(near_dup_keys), change_log_rows=len(change_log_entries), field_issue_rows=len(field_issue_rows), manual_review_count=len(manual_review), source_snapshot=audit_obj['source_snapshot'])
     quality['checks'] = OrderedDict([('counts_sum_to_total_rows', sum(counts.values()) == len(audit_rows)), ('clean_rows_equal_keep_count', len(clean_records) == counts['keep']), ('no_imputation', True), ('clean_csv_matches_audit_keep_rows', rows_consistent(audit_rows, clean_records))])
     quality.update(status=status, unmapped_codes=unmapped_codes, column_mapping=rules_obj['column_mapping'])
     clean_path = out_dir / paths['clean_data']
@@ -1597,9 +1804,73 @@ def clean_case(input_arg, out_arg, dict_arg=None, case_arg=None, args=None):
         for r in clean_records:
             w.writerow([r['station'], r['indicator'], r['value'], r['unit']] + r['extras'])
     written.add(paths['clean_data'])
-    for role, obj in (('audit', audit_obj), ('qc', quality), ('rules', rules_obj)):
+    with open(clean_path, encoding='utf-8', newline='') as fh:
+        reader = csv.DictReader(fh)
+        clean_header_disk = list(reader.fieldnames or [])
+        clean_rows_disk = list(reader)
+    rec_counts = build_counts(audit_rows)
+    clean_csv_records = [{'station': c.get('station'), 'indicator': c.get('indicator'), 'value': c.get('value'), 'unit': c.get('unit')} for c in clean_rows_disk]
+    keep_audit = [r for r in audit_rows if r['action'] == 'keep']
+    clean_matches_audit = (len(clean_csv_records) == len(keep_audit)) and rows_consistent(audit_rows, clean_csv_records)
+    rules_hit = OrderedDict()
+    for r in audit_rows:
+        rid = r.get('rule_id') or 'unknown'
+        rules_hit[rid] = rules_hit.get(rid, 0) + 1
+    rules_hit = OrderedDict(sorted(rules_hit.items()))
+    per_metric_keep = OrderedDict()
+    for c in clean_rows_disk:
+        per_metric_keep[c.get('indicator')] = per_metric_keep.get(c.get('indicator'), 0) + 1
+    per_metric_keep = OrderedDict(sorted(per_metric_keep.items()))
+    changed_cells = sum((1 for e in change_log_entries if e['column'] != 'row'))
+    excluded_logged = sorted((e['row'] for e in change_log_entries if str(e['rule_id']).startswith('exclude.')))
+    nonkeep_rows = sorted((r['row'] for r in audit_rows if r['action'] != 'keep'))
+    assertions_raw = [
+        ('counts_sum_to_total_rows', sum(rec_counts.values()) == len(audit_rows), 'sum(counts)=%d, total_rows=%d' % (sum(rec_counts.values()), len(audit_rows))),
+        ('quality_counts_equal_recomputed', dict(counts) == dict(rec_counts), 'quality.json counts=%s, recomputed=%s' % (json.dumps(dict(counts), sort_keys=True), json.dumps(dict(rec_counts), sort_keys=True))),
+        ('clean_csv_row_count_equals_keep_count', len(clean_rows_disk) == rec_counts.get('keep', 0), 'clean.csv rows=%d, keep=%d' % (len(clean_rows_disk), rec_counts.get('keep', 0))),
+        ('clean_csv_header_matches', clean_header_disk == ['station', 'indicator', 'value', 'unit'] + extra_cols, 'header=%r' % (clean_header_disk,)),
+        ('clean_csv_matches_audit_keep_rows', clean_matches_audit, 'clean.csv rows match audit.json keep rows one-to-one'),
+        ('rules_hit_sum_equals_total_rows', sum(rules_hit.values()) == len(audit_rows), 'sum(rules_hit)=%d, total_rows=%d' % (sum(rules_hit.values()), len(audit_rows))),
+        ('every_excluded_row_has_change_log_entry', excluded_logged == nonkeep_rows, 'logged=%d, non-keep=%d' % (len(excluded_logged), len(nonkeep_rows))),
+        ('manual_review_rows_are_invalid_and_excluded', all(((r.get('needs_review') and r['action'] == 'invalid') for r in audit_rows if r.get('needs_review'))) and (not any((r.get('needs_review') for r in keep_audit))), 'manual_review=%d rows, all action invalid and outside clean.csv' % len(manual_review)),
+    ]
+    checks = OrderedDict(((n, bool(p)) for n, p, _d in assertions_raw))
+    if not all(checks.values()):
+        die('quality_report self-check failed: %s' % ', '.join((n for n, v in checks.items() if not v)))
+    quality_report = OrderedDict()
+    quality_report['case_id'] = case_id
+    quality_report['status'] = status
+    quality_report['version'] = VERSION
+    quality_report['single_source'] = 'every number in this file is recomputed from the written clean.csv and the final audit rows; result.json and report.md carry no independent counts'
+    quality_report['counts'] = counts
+    quality_report['change_log_rows'] = len(change_log_entries)
+    quality_report['field_issue_rows'] = len(field_issue_rows)
+    quality_report['recomputed'] = OrderedDict([('total_rows', len(audit_rows)), ('retained_keep_rows', rec_counts.get('keep', 0)), ('excluded_rows', len(audit_rows) - rec_counts.get('keep', 0)), ('per_action', rec_counts), ('per_metric_keep_rows', per_metric_keep), ('changed_cells_logged', changed_cells), ('change_log_rows', len(change_log_entries)), ('field_issue_rows', len(field_issue_rows)), ('manual_review_rows', len(manual_review))])
+    quality_report['rules_hit'] = rules_hit
+    quality_report['assertions'] = [OrderedDict([('name', n), ('passed', bool(p)), ('detail', d)]) for n, p, d in assertions_raw]
+    quality_report['checks'] = checks
+    quality_report['manual_review'] = manual_review
+    quality_report['manifest'] = OrderedDict([('skill', 'scientific-data-cleaning'), ('version', VERSION), ('script_sha256', sha256_file(os.path.abspath(__file__))), ('data_sha256', data_hash), ('data_files', [f.name for f in data_paths]), ('input_format', csv_meta.get('input_format', 'delimited_text')), ('dictionary_file', dict_name), ('dictionary_sha256', dict_hash), ('random_seed', None), ('deterministic', True), ('invocation', OrderedDict([('tables', table_args), ('keep_extra_cols', keep_extra), ('exact_station_case', exact_case), ('success_status', success_status), ('multi_input', len(units) > 1)]))])
+    quality_report['files'] = OrderedDict([('clean_data', paths['clean_data']), ('audit', paths['audit']), ('qc', paths['qc']), ('quality_report', paths['quality_report']), ('change_log', paths['change_log']), ('field_issues', paths['field_issues']), ('rules', paths['rules']), ('report', paths['report']), ('code', paths['code']), ('result', 'result.json')])
+    for role, obj in (('audit', audit_obj), ('qc', quality), ('rules', rules_obj), ('quality_report', quality_report)):
         write_json(out_dir / paths[role], obj)
         written.add(paths[role])
+    change_log_path = out_dir / paths['change_log']
+    change_log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(change_log_path, 'w', encoding='utf-8', newline='') as fh:
+        w = csv.writer(fh, delimiter=',', lineterminator='\n')
+        w.writerow(['row', 'column', 'old_value', 'new_value', 'rule_id', 'action'])
+        for e in change_log_entries:
+            w.writerow([e['row'], e['column'], e['old_value'], e['new_value'], e['rule_id'], e['action']])
+    written.add(paths['change_log'])
+    field_issues_path = out_dir / paths['field_issues']
+    field_issues_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(field_issues_path, 'w', encoding='utf-8', newline='') as fh:
+        w = csv.writer(fh, delimiter=',', lineterminator='\n')
+        w.writerow(['field', 'issue', 'count', 'row_fraction', 'example_rows', 'rule_id'])
+        for e in field_issue_rows:
+            w.writerow([e['field'], e['issue'], e['count'], e['row_fraction'], e['example_rows'], e['rule_id']])
+    written.add(paths['field_issues'])
 
     def md_cell(x):
         return str(x).replace('|', '\\|').replace('\r', ' ').replace('\n', ' ')
@@ -1624,9 +1895,14 @@ def clean_case(input_arg, out_arg, dict_arg=None, case_arg=None, args=None):
         report_lines += ['', '## Near-duplicate station spellings (merged by key normalisation)', '| station_key | indicator | variants | rows |', '|-|-|-|-|']
         for n in near_dup_keys:
             report_lines.append('| %s | %s | %s | %s |' % (md_cell(n['station_key']), md_cell(n['indicator']), ', '.join((md_cell(x) for x in n['station_variants'])), ', '.join((str(x) for x in n['rows']))))
+    report_lines += ['', '## Audit trail', '- Cell-level changes/exclusions: `%s` (%d entries)' % (paths['change_log'], len(change_log_entries)), '- Field issue counts: `%s` (%d issue rows)' % (paths['field_issues'], len(field_issue_rows)), '- Recomputed numbers, assertions and manifest: `%s` (%d/%d assertions passed)' % (paths['quality_report'], sum((1 for v in checks.values() if v)), len(checks)), '- Manual review rows: %d (original values preserved in audit.json raw; never rewritten or imputed)' % len(manual_review)]
+    for item in manual_review[:20]:
+        report_lines.append('  - row %d %s: %r (%s)' % (item['row'], item['column'], item.get('raw_value'), item.get('rule_id')))
+    if len(manual_review) > 20:
+        report_lines.append('  - (%d further manual_review rows in result.json/audit.json/quality_report.json)' % (len(manual_review) - 20))
     report_lines += ['', '## Limitations']
     report_lines += ['- ' + x for x in limitations]
-    report_lines += ['', 'Full row-level evidence: `%s`; counts: `%s`; rules: `%s`.' % (paths['audit'], paths['qc'], paths['rules']), '']
+    report_lines += ['', 'Full row-level evidence: `%s`; counts: `%s`; rules: `%s`; changes: `%s`; field issues: `%s`; recomputation: `%s`.' % (paths['audit'], paths['qc'], paths['rules'], paths['change_log'], paths['field_issues'], paths['quality_report']), '']
     report_path = out_dir / paths['report']
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text('\n'.join(report_lines), encoding='utf-8')
@@ -1644,13 +1920,158 @@ def clean_case(input_arg, out_arg, dict_arg=None, case_arg=None, args=None):
         shutil.copyfile(src, dst)
         written.add(rel)
     result = OrderedDict()
-    result.update(case_id=case_id, status=status, warnings=contract_warnings, limitations=limitations, column_mapping=rules_obj['column_mapping'], unmapped_codes=unmapped_codes)
+    result.update(case_id=case_id, status=status, stage='complete', warnings=contract_warnings, limitations=limitations, column_mapping=rules_obj['column_mapping'], unmapped_codes=unmapped_codes, manual_review=manual_review)
     result.update(result_fields)
     result.update(inputs=OrderedDict([('data_file', data_path.name), ('data_sha256', data_hash), ('data_files', [f.name for f in data_paths]), ('input_format', csv_meta.get('input_format', 'delimited_text')), ('dictionary_file', dict_name), ('dictionary_sha256', dict_hash)]), script_version=VERSION)
     write_json(out_dir / 'result.json', result)
     written.add('result.json')
     verify_outputs(out_dir, paths, extra_copies, result_fields, materialized, case_id, status, success_status, extra_cols)
     return (result, paths, counts, out_dir)
+
+
+def _rebase_contract(case_obj, out_dir, new_out):
+    """Rebase absolute contract paths under --out into the replay directory.
+
+    The path stays absolute so the replay emits the same normalization warning
+    and the same relative result.json fields as the original run.
+    """
+    contract = case_obj.get('output_contract')
+    if not isinstance(contract, dict):
+        return False
+    changed = False
+    for key, spec in contract.items():
+        if isinstance(spec, str):
+            rel, note = normalize_contract_path(spec, out_dir)
+            if rel and note:
+                contract[key] = str(Path(new_out) / rel).replace('\\', '/')
+                changed = True
+        elif isinstance(spec, dict):
+            for vk in ('value', 'path'):
+                if isinstance(spec.get(vk), str):
+                    rel, note = normalize_contract_path(spec[vk], out_dir)
+                    if rel and note:
+                        spec[vk] = str(Path(new_out) / rel).replace('\\', '/')
+                        changed = True
+    return changed
+
+
+def verify_run(args):
+    """Replay the cleaning into a temp dir and compare every deliverable.
+
+    Exit codes: 0 all files/keys match; 1 nothing prior to verify (nothing was
+    produced); 2 replay failure or mismatch (result.json is then rewritten with
+    status failed, stage verify, verify.mismatches).
+    """
+    out_dir = Path(args.out)
+    result_path = out_dir / 'result.json'
+    input_dir = None
+    for group in (args.input if isinstance(args.input, (list, tuple)) else [args.input]):
+        specs = [s.strip() for s in str(group).split(',') if s.strip()]
+        if specs:
+            p0 = Path(specs[0])
+            input_dir = p0 if p0.is_dir() else p0.parent
+            break
+    if not result_path.is_file():
+        case_id = None
+        try:
+            cp = Path(args.case) if args.case else (input_dir / 'case.json' if input_dir else None)
+            if cp is not None and cp.is_file():
+                obj = read_json(cp)
+                if isinstance(obj, dict) and obj.get('case_id') is not None:
+                    case_id = str(obj.get('case_id')).strip()
+        except HardFailure:
+            case_id = None
+        res = OrderedDict([('case_id', case_id or (out_dir.name or 'unknown')), ('status', 'failed'), ('stage', 'verify'), ('error', 'verify: no prior result.json in --out; nothing was produced to verify'), ('warnings', []), ('limitations', ['Nothing was verified: --out holds no result.json or cleaned table from a previous run.']), ('script_version', VERSION)])
+        try:
+            write_json(result_path, res)
+        except OSError as exc:
+            print('ERROR: verify: no prior result.json and it could not be written (%s)' % exc, file=sys.stderr)
+            return 1
+        print('ERROR: verify: no prior result.json in %r; nothing was produced to verify' % str(out_dir), file=sys.stderr)
+        return 1
+    try:
+        original = read_json(result_path)
+    except HardFailure as exc:
+        res = OrderedDict([('case_id', 'unknown'), ('status', 'failed'), ('stage', 'verify'), ('error', 'verify: prior result.json is unreadable (%s)' % exc), ('warnings', []), ('limitations', ['The prior result.json could not be parsed; the replay could not be compared.']), ('script_version', VERSION)])
+        try:
+            write_json(result_path, res)
+        except OSError:
+            pass
+        print('ERROR: verify: prior result.json is unreadable (%s)' % exc, file=sys.stderr)
+        return 2
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_out = Path(tmp) / 'out'
+        replay_case_arg = args.case
+        try:
+            cp = Path(args.case) if args.case else (input_dir / 'case.json' if input_dir else None)
+            if cp is not None and cp.is_file():
+                case_obj = read_json(cp)
+                if isinstance(case_obj, dict) and _rebase_contract(case_obj, out_dir, tmp_out):
+                    replay_case_arg = str(Path(tmp) / 'case_verify.json')
+                    write_json(replay_case_arg, case_obj)
+        except HardFailure:
+            pass
+        replay_args = argparse.Namespace(station_col=args.station_col, indicator_col=args.indicator_col, value_col=args.value_col, unit_col=args.unit_col, table=args.table, keep_extra_cols=args.keep_extra_cols, success_status=args.success_status, exact_station_case=args.exact_station_case)
+        replay_files = []
+        mismatch = []
+        try:
+            clean_case(args.input, tmp_out, args.dictionary, replay_case_arg, replay_args)
+        except HardFailure as exc:
+            mismatch.append('replay failed: %s' % exc)
+        except (OSError, ValueError, sqlite3.Error, UnicodeError) as exc:
+            mismatch.append('replay raised %s: %s' % (type(exc).__name__, exc))
+        if not mismatch:
+            replay_files = sorted((p.relative_to(tmp_out).as_posix() for p in tmp_out.rglob('*') if p.is_file()))
+            for rel in replay_files:
+                if rel == 'result.json':
+                    continue
+                target = out_dir / rel
+                if not target.is_file():
+                    mismatch.append('missing in --out: %s' % rel)
+                elif sha256_file(target) != sha256_file(tmp_out / rel):
+                    mismatch.append('sha256 differs: %s' % rel)
+            try:
+                replay_result = read_json(tmp_out / 'result.json')
+            except HardFailure as exc:
+                replay_result = None
+                mismatch.append('replay result.json unreadable: %s' % exc)
+            if isinstance(replay_result, dict) and isinstance(original, dict):
+                for key in sorted(set(original) | set(replay_result)):
+                    if key in ('verify', 'verify_error'):
+                        continue
+                    if original.get(key) != replay_result.get(key):
+                        mismatch.append('result.json key %r differs: %r != %r' % (key, original.get(key), replay_result.get(key)))
+        if mismatch:
+            updated = OrderedDict(original) if isinstance(original, dict) else OrderedDict()
+            updated['status'] = 'failed'
+            updated['stage'] = 'verify'
+            prev = updated.get('verify_error')
+            updated['verify_error'] = (list(prev) if isinstance(prev, list) else ([prev] if prev else [])) + mismatch
+            updated['verify'] = OrderedDict([('passed', False), ('checked_files', [f for f in replay_files if f != 'result.json']), ('mismatches', mismatch)])
+            try:
+                write_json(result_path, updated)
+            except OSError as exc:
+                print('ERROR: verify: could not rewrite result.json (%s)' % exc, file=sys.stderr)
+            print('ERROR: verify replay mismatch: %s' % '; '.join(mismatch), file=sys.stderr)
+            return 2
+        print('VERIFY OK: %d deliverable file(s) match SHA-256 and result.json keys' % len([f for f in replay_files if f != 'result.json']))
+        return 0
+
+
+def _sanitize_error(message, out_arg):
+    """Keep machine-local absolute paths out of structured error text."""
+    text = str(message)
+    cands = set()
+    try:
+        cands.add(str(out_arg))
+        cands.add(os.path.abspath(str(out_arg)))
+        cands.add(str(Path(out_arg).resolve()))
+    except (OSError, ValueError):
+        pass
+    for c in sorted(cands, key=len, reverse=True):
+        if c:
+            text = text.replace(c.replace('\\', '/'), '<out>').replace(c, '<out>')
+    return text
 
 
 def main(argv=None):
@@ -1667,15 +2088,19 @@ def main(argv=None):
     ap.add_argument('--keep-extra-cols', action='store_true', help='pass non-core columns through verbatim as extra clean.csv columns')
     ap.add_argument('--success-status', default=None, help="success status value (default: case.json declaration or 'ok')")
     ap.add_argument('--exact-station-case', action='store_true', help='group duplicate/conflict keys by the exact stripped station spelling (no NFKC/casefold near-duplicate merging)')
+    ap.add_argument('--verify', action='store_true', help='replay the same cleaning into a temporary directory and compare SHA-256 of every deliverable and every result.json key; mismatch rewrites result.json with status failed, stage verify and exits 2')
     args = ap.parse_args(argv)
+    if getattr(args, 'verify', False):
+        sys.exit(verify_run(args))
     try:
         result, paths, counts, out_dir = clean_case(args.input, args.out, args.dictionary, args.case, args)
     except HardFailure as exc:
-        write_failure_result(exc)
-        print('ERROR: %s' % exc, file=sys.stderr)
+        message = _sanitize_error(exc, args.out)
+        write_failure_result(message)
+        print('ERROR: %s' % message, file=sys.stderr)
         sys.exit(2)
     except (OSError, ValueError, sqlite3.Error, UnicodeError) as exc:
-        message = 'unexpected %s: %s' % (type(exc).__name__, exc)
+        message = _sanitize_error('unexpected %s: %s' % (type(exc).__name__, exc), args.out)
         write_failure_result(message)
         print('ERROR: %s' % message, file=sys.stderr)
         sys.exit(2)

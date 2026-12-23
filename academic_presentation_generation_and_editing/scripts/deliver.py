@@ -8,7 +8,7 @@ sys.dont_write_bytecode = True
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ppt_edit import (Pkg, apply_ops, norm, part_diff, render_deck, run_check, sha, snapshot, layout_of, shape_box, shape_ph,
-                      slide_owned_parts,
+                      slide_owned_parts, structure_check,
                       effective_placeholder_box, effective_placeholder_fit,
                       table_text_lines, slide_text_lines, compact_ws, CJK_RE, NS, A, tables_of, estimate_lines, content_sha, etree)
 from note_claims import TERM, build_number_index, unsupported_numbers, table_number_tokens, unsupported_terms
@@ -82,19 +82,25 @@ def status_token(order):
          or re.search(r'(?:完成时|完成后)状态[^A-Za-z0-9]{0,3}([A-Za-z][\w-]*)', text))
     return m.group(1) if m else 'success'
 _RESULT_DEFAULTS = {
-    'case_id': 'unknown', 'status': 'partial', 'editable_source': None, 'export_artifact': None,
+    'case_id': 'unknown', 'status': 'partial', 'stage': 'deliver', 'editable_source': None, 'export_artifact': None,
     'content_map': [], 'compliance_checks': {}, 'exceptions': [], 'exception_categories': [],
     'blocked_fabrication': None, 'limitations': [], 'changes': [], 'uncertainty': [],
     'preview_mode': None, 'input_sha256': None, 'pptx_sha256': None, 'pptx_content_sha256': None,
-    'pdf_sha256': None,
+    'pdf_sha256': None, 'verify': None,
 }
 _BASE_RESULT_KEYS = set(_RESULT_DEFAULTS)
 _CONTRACT_ALIASES = {
-    'final_state': 'status', 'state': 'status',
+    'final_state': 'status', 'state': 'status', 'completion_state': 'status',
     'page_map': 'content_map', 'slides_map': 'content_map', 'slide_map': 'content_map',
+    'page_claims': 'content_map', 'slide_claims': 'content_map', 'slides': 'content_map',
     'deck': 'editable_source', 'pptx': 'editable_source', 'presentation': 'editable_source',
-    'pdf': 'export_artifact', 'export': 'export_artifact',
-    'checks': 'compliance_checks', 'errors': 'exceptions', 'limits': 'limitations',
+    'editable_deck': 'editable_source', 'slides_pptx': 'editable_source',
+    'pdf': 'export_artifact', 'export': 'export_artifact', 'export_pdf': 'export_artifact',
+    'rendered_pdf': 'export_artifact', 'pdf_artifact': 'export_artifact',
+    'checks': 'compliance_checks', 'audit': 'compliance_checks', 'compliance': 'compliance_checks',
+    'errors': 'exceptions', 'issues': 'exceptions', 'limits': 'limitations',
+    'blocked': 'blocked_fabrication', 'fabrication': 'blocked_fabrication',
+    'preview': 'preview_mode', 'render_mode': 'preview_mode',
 }
 def _sync_contract_aliases(res, case):
     for field in contract_fields(case or {}):
@@ -595,6 +601,279 @@ def fabrication_offenders(problems):
 def _exception_fields(res, errors):
     res['exceptions'] = [classify_exception(x) for x in errors]
     res['exception_categories'] = sorted({ x.split(':')[0] for x in res['exceptions'] if ':' in x.split(' ')[0]})
+_SCOPE_PAGE_KEYS = ('authorized_pages', 'editable_pages', 'allowed_pages', 'allowed_slides', 'editable_slides')
+_SCOPE_FIELD_KEYS = ('allowed_fields', 'fields', 'editable_fields', 'authorized_fields')
+_FIELD_ALIASES = {'text': 'text', 'title': 'text', 'body': 'text', 'slide_text': 'text',
+                  'notes': 'notes', 'note': 'notes', 'speaker_notes': 'notes', 'speech': 'notes'}
+def edit_scope_policy(order, ops):
+    """Explicit edit authorization from workorder/--ops (None = all in plan)."""
+    raw = {}
+    for src in (order or {}, ops or {}):
+        if not isinstance(src, dict):
+            continue
+        es = src.get('edit_scope')
+        if isinstance(es, dict):
+            for k, v in es.items():
+                if v is not None:
+                    raw[k] = v
+        for key in _SCOPE_PAGE_KEYS:
+            if key in src:
+                raw.setdefault('pages', src[key])
+        for key in _SCOPE_FIELD_KEYS:
+            if key in src:
+                raw.setdefault('fields', src[key])
+    pages = raw.get('pages')
+    if isinstance(pages, (str, int)):
+        pages = [pages]
+    if isinstance(pages, list):
+        try:
+            pages = sorted({int(p) for p in pages})
+        except (TypeError, ValueError):
+            raise ValueError('edit_scope pages must be integer slide numbers')
+    else:
+        pages = None
+    fields = raw.get('fields')
+    if isinstance(fields, str):
+        fields = [fields]
+    if isinstance(fields, list):
+        normed = sorted({_FIELD_ALIASES.get(str(f).strip().lower()) for f in fields if _FIELD_ALIASES.get(str(f).strip().lower())})
+        fields = normed or None
+    else:
+        fields = None
+    return {'pages': pages, 'fields': fields}
+def check_edit_scope(edits, policy):
+    """Refuse edits outside the declared scope instead of silently applying them."""
+    for e in edits or []:
+        slide = e.get('slide')
+        if policy.get('pages') is not None and slide not in policy['pages']:
+            raise ValueError('edit outside authorized scope: slide %s not in authorized pages %s'
+                             % (slide, policy['pages']))
+        field = 'notes' if e.get('op') == 'set_notes' else 'text'
+        if policy.get('fields') is not None and field not in policy['fields']:
+            raise ValueError('edit op %s (field %s) outside authorized scope fields %s'
+                             % (e.get('op'), field, policy['fields']))
+def ghost_deck_check(snaps, authored_pages=None):
+    """Title-only story readability (ghost deck / action titles).
+
+    Flags (non-blocking warnings): missing title, generic section label such as
+    "Results", a title too short to state a claim, duplicate title. Only
+    authored pages are judged; untouched source pages are not second-guessed.
+    """
+    generic = {'title', 'titles', 'results', 'result', 'methods', 'method', 'discussion',
+               'conclusion', 'conclusions', 'introduction', 'background', 'limitations',
+               'limitation', 'overview', 'summary', 'outline', 'agenda', 'questions',
+               'question', 'thanks', 'thank you', 'experimental', 'supplementary'}
+    flags, titles, seen = [], [], {}
+    authored = None if authored_pages is None else set(authored_pages)
+    for s in snaps:
+        t = norm(s.get('title'))
+        titles.append(t)
+        if authored is not None and s.get('slide') not in authored:
+            continue
+        key = t.casefold()
+        if not t:
+            flags.append({'slide': s['slide'], 'issue': 'missing title'})
+            continue
+        stripped = t.strip(' .:：').casefold()
+        if stripped in generic:
+            flags.append({'slide': s['slide'], 'issue': 'generic section title', 'title': t})
+            continue
+        body = re.sub(r'^\s*(?:results?|methods?|discussion|conclusions?|limitations?|background|introduction)\s*[:：\-]\s*',
+                      '', t, flags=re.I)
+        words = len(re.findall(r'[A-Za-z0-9][A-Za-z0-9\-\.]*', body))
+        cjk = len(re.findall(r'[\u4e00-\u9fff]', body))
+        if (cjk and cjk < 4 and words < 2) or (not cjk and words < 2):
+            flags.append({'slide': s['slide'], 'issue': 'title too short to state a claim', 'title': t})
+        if key in seen:
+            flags.append({'slide': s['slide'], 'issue': 'duplicate title', 'duplicate_of': seen[key], 'title': t})
+        else:
+            seen[key] = s['slide']
+    return {'status': 'pass' if not flags else 'warn',
+            'title_only_story': ' | '.join(t for t in titles if t),
+            'titles': titles, 'flags': flags, 'slides': len(snaps),
+            'authored_pages': sorted(authored) if authored is not None else None}
+def field_changes_between(src_snaps, new_snaps, changes, edited_pages):
+    """Independent snapshot diff: only declared text/notes fields may change."""
+    src_by = {s['slide']: s for s in src_snaps}
+    new_by = {s['slide']: s for s in new_snaps}
+    expected_text, expected_notes = {}, {}
+    for ch in changes or []:
+        if ch.get('kind') == 'text':
+            oid = str((ch.get('object') or {}).get('id', ''))
+            expected_text[(ch.get('slide'), oid)] = ch.get('new')
+        elif ch.get('kind') == 'notes':
+            expected_notes[ch.get('slide')] = ch.get('new')
+    field_changes, unexpected = [], []
+    for slide in sorted(src_by):
+        a = src_by[slide]
+        b = new_by.get(slide)
+        if b is None:
+            unexpected.append({'slide': slide, 'issue': 'slide missing from delivered deck'})
+            continue
+        if slide not in edited_pages:
+            continue
+        a_objs = {str(o['id']): o for o in a.get('visible', [])}
+        b_objs = {str(o['id']): o for o in b.get('visible', [])}
+        for oid in sorted(set(a_objs) | set(b_objs)):
+            ao, bo = a_objs.get(oid), b_objs.get(oid)
+            old_text = ao.get('text') if ao else None
+            new_text = bo.get('text') if bo else None
+            if old_text != new_text:
+                expected = (slide, oid) in expected_text and expected_text[(slide, oid)] == new_text
+                rec = {'slide': slide, 'field': 'text',
+                       'object': {'id': oid, 'name': (bo or ao).get('name')},
+                       'old': old_text, 'new': new_text, 'declared': bool(expected)}
+                if expected:
+                    field_changes.append(rec)
+                else:
+                    unexpected.append(rec)
+        if a.get('notes') != b.get('notes'):
+            expected = slide in expected_notes and expected_notes[slide] == b.get('notes')
+            rec = {'slide': slide, 'field': 'notes', 'old': a.get('notes'), 'new': b.get('notes'),
+                   'declared': bool(expected)}
+            if expected:
+                field_changes.append(rec)
+            else:
+                unexpected.append(rec)
+        if a.get('tables') != b.get('tables'):
+            unexpected.append({'slide': slide, 'field': 'tables', 'issue': 'table content changed in edit mode'})
+    for (slide, oid), want in sorted(expected_text.items(), key=lambda x: (x[0][0], x[0][1])):
+        if slide in edited_pages:
+            bo = {str(o['id']): o for o in new_by.get(slide, {}).get('visible', [])}.get(oid)
+            if bo is None or bo.get('text') != want:
+                unexpected.append({'slide': slide, 'field': 'text', 'object': {'id': oid},
+                                   'issue': 'declared text change not observed', 'expected': want})
+    for slide, want in expected_notes.items():
+        if slide in edited_pages and new_by.get(slide, {}).get('notes') != want:
+            unexpected.append({'slide': slide, 'field': 'notes',
+                               'issue': 'declared notes change not observed', 'expected': want})
+    return field_changes, unexpected
+def edit_scope_document(case_id, plan, res, src_snaps, checks, edited_pages, allowed_parts):
+    edits = []
+    for ch in res.get('changes', []):
+        entry = {'slide': ch.get('slide'), 'field': 'notes' if ch.get('kind') == 'notes' else 'text',
+                 'old': ch.get('old'), 'new': ch.get('new'), 'reason': ch.get('reason', '')}
+        if ch.get('kind') == 'notes':
+            entry['op'] = 'set_notes'
+            entry['mode'] = ch.get('mode', 'replace')
+        else:
+            entry['op'] = 'set_text'
+            entry['target'] = ch.get('object')
+        edits.append(entry)
+    return {'schema': 'edit_scope/v1', 'case_id': case_id, 'mode': 'edit',
+            'starting_deck': plan.get('starting_deck'),
+            'starting_deck_sha256': res.get('input_sha256'),
+            'authorized_pages': sorted(edited_pages),
+            'authorized_fields': sorted({e['field'] for e in edits}),
+            'allowed_parts': sorted(allowed_parts),
+            'untouched_pages': checks.get('untouched_pages', []),
+            'edits': edits,
+            'rules': {'outside_scope': 'byte-identical (slide/notes/rels parts)',
+                      'in_scope': 'only declared text/notes fields may change',
+                      'out_of_scope_action': 'request refused before writing the deck'}}
+def diff_report_document(res, checks, allowed_parts, field_changes, unexpected,
+                         untouched_ok, outside_scope_pages):
+    changed = checks.get('changed_parts', [])
+    unauthorized = [p['part'] for p in changed if p.get('part') not in allowed_parts]
+    added = [p['part'] for p in changed if p.get('change') == 'added']
+    removed = [p['part'] for p in changed if p.get('change') == 'removed']
+    modified = [p['part'] for p in changed if p.get('change') == 'modified']
+    report = {'schema': 'diff_report/v1', 'case_id': res.get('case_id'),
+              'starting_deck_sha256': res.get('input_sha256'),
+              'delivered_sha256': res.get('pptx_sha256'),
+              'delivered_content_sha256': res.get('pptx_content_sha256'),
+              'changed_parts': changed,
+              'modified_parts': modified, 'added_parts': added, 'removed_parts': removed,
+              'authorized_parts': sorted(allowed_parts),
+              'unauthorized_changed_parts': unauthorized,
+              'outside_scope_pages': sorted(outside_scope_pages),
+              'outside_scope_pages_byte_identical': bool(untouched_ok),
+              'declared_edits': [{'slide': ch.get('slide'),
+                                  'field': 'notes' if ch.get('kind') == 'notes' else 'text',
+                                  'old': ch.get('old'), 'new': ch.get('new')}
+                                 for ch in res.get('changes', [])],
+              'field_changes': field_changes,
+              'unexpected_field_changes': unexpected,
+              'in_scope_fields_only': not unexpected,
+              'status': 'pass' if (not unauthorized and untouched_ok and not unexpected) else 'fail'}
+    return report
+def compare_verify(primary, replay, case=None):
+    """Compare a delivered result.json with a fresh replay from the same inputs."""
+    mismatches = []
+    ignore = ('pdf_sha256', 'verify')
+    pk = sorted(k for k in primary if k not in ignore)
+    rk = sorted(k for k in replay if k not in ignore)
+    if pk != rk:
+        mismatches.append('result keys differ: ' + ', '.join(sorted(set(pk) ^ set(rk))))
+    for key in sorted(set(pk) & set(rk)):
+        if primary[key] != replay[key]:
+            mismatches.append('field %s differs' % key)
+    contract_ok = True
+    for field in contract_fields(case or {}):
+        if primary.get(field) != replay.get(field):
+            contract_ok = False
+            mismatches.append('contract field %s differs' % field)
+    return {'status': 'pass' if not mismatches else 'fail', 'mismatches': mismatches,
+            'pptx_bytes_match': primary.get('pptx_sha256') == replay.get('pptx_sha256'),
+            'pptx_content_sha256_match': primary.get('pptx_content_sha256') == replay.get('pptx_content_sha256'),
+            'audit_match': not mismatches, 'contract_match': contract_ok,
+            'volatile_keys_ignored': list(ignore)}
+def verify_replay(root, out, res, args, case):
+    """Re-run the whole pipeline into a temp dir and compare the result."""
+    import subprocess, tempfile
+    try:
+        base = str(Path(out).resolve().parent)
+        replay = tempfile.mkdtemp(prefix='p2-verify-', dir=base)
+    except Exception:
+        replay = tempfile.mkdtemp(prefix='p2-verify-')
+    try:
+        cmd = [sys.executable, '-B', str(Path(__file__).resolve().parent / 'ppt_edit.py'), 'run',
+               '--case', str(root), '--out', replay, '--work', str(Path(replay) / 'work')]
+        if getattr(args, 'ops', None):
+            cmd += ['--ops', str(_resolve_ops(args.ops, root))]
+        wo = getattr(args, 'workorder', None)
+        if wo:
+            p = Path(wo) if Path(wo).is_absolute() else Path(root) / wo
+            cmd += ['--workorder', str(p)]
+        env = dict(os.environ)
+        env['PYTHONDONTWRITEBYTECODE'] = '1'
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace',
+                              timeout=600, env=env)
+        replay_res = read(Path(replay) / 'result.json') if (Path(replay) / 'result.json').is_file() else None
+        if not isinstance(replay_res, dict):
+            return {'status': 'fail', 'mismatches': ['replay produced no result.json (exit %s)' % proc.returncode],
+                    'replay_exit': proc.returncode, 'pptx_bytes_match': False,
+                    'pptx_content_sha256_match': False, 'audit_match': False, 'contract_match': False}
+        info = compare_verify(res, replay_res, case)
+        info['replay_exit'] = proc.returncode
+        return info
+    except Exception as exc:
+        return {'status': 'fail', 'mismatches': ['verify replay error: %s: %s' % (type(exc).__name__, exc)],
+                'pptx_bytes_match': False, 'pptx_content_sha256_match': False,
+                'audit_match': False, 'contract_match': False}
+    finally:
+        shutil.rmtree(replay, ignore_errors=True)
+def apply_verify_result(res, vinfo):
+    """Record a --verify replay verdict; a mismatch must flip status to fail.
+
+    A stale success must never survive a failed replay: status becomes fail and
+    stage becomes verify so downstream consumers can tell delivery from audit.
+    """
+    res['verify'] = vinfo
+    if isinstance(vinfo, dict) and vinfo.get('status') == 'pass':
+        return None
+    res['stage'] = 'verify'
+    res['status'] = 'fail'
+    mismatches = vinfo.get('mismatches') if isinstance(vinfo, dict) else None
+    msg = classify_exception('invalid_input: verify replay mismatch: '
+                             + '; '.join(mismatches or ['unknown mismatch']))
+    ex = res.setdefault('exceptions', [])
+    if msg not in ex:
+        ex.append(msg)
+    res['exception_categories'] = sorted({x.split(':')[0] for x in ex if ':' in x.split(' ')[0]})
+    return msg
+
+
 def build_plan(root, order, case, explicit_ops=None, order_path=None):
     root = Path(root)
     ops = dict(explicit_ops or {})
@@ -1137,7 +1416,7 @@ def run(args):
         print(res['status'], res['exceptions'])
         raise SystemExit(2)
     # Remove only owned stale artifacts so a rerun cannot masquerade as current.
-    for p in (deck, pdf, out / 'ooxml-preview.pdf'):
+    for p in (deck, pdf, out / 'ooxml-preview.pdf', out / 'edit_scope.json', out / 'diff_report.json'):
         if p.exists():
             p.unlink()
     for p in out.glob('page-*.png'):
@@ -1166,7 +1445,20 @@ def run(args):
         pages = plan.get('pages', [])
         mode = plan.get('mode', 'edit')
         build_reports = []
+        policy = edit_scope_policy(order, explicit or {})
         if mode == 'edit':
+            try:
+                check_edit_scope(plan.get('edits', []), policy)
+            except ValueError as exc:
+                # Refuse before writing the deck: an edit outside the declared
+                # scope must never be silently applied.
+                checks['edit_scope'] = {'status': 'refused', 'reason': str(exc),
+                                        'authorized_pages': policy.get('pages'),
+                                        'authorized_fields': policy.get('fields')}
+                res['limitations'] = list(dict.fromkeys(
+                    list(res.get('limitations') or [])
+                    + ['Edit scope refused before writing the deck: ' + str(exc)]))
+                raise
             src = local(root, plan.get('starting_deck') or order.get('starting_deck'))
             if not plan.get('edits'):
                 raise ValueError('no scoped edit operations ''(supply --ops or a quoted title edit)')
@@ -1208,6 +1500,13 @@ def run(args):
         snaps = snapshot(pkg)
         res['pptx_content_sha256'] = content_sha(pkg)
         checks['slide_count'] = len(snaps)
+        structure = structure_check(pkg)
+        checks['structure'] = structure
+        structure_fail = structure['status'] != 'pass'
+        if structure_fail:
+            errors.append('corrupt_package: OOXML structure check failed: '
+                          + '; '.join(structure['issues']))
+        checks['ghost_deck'] = ghost_deck_check(snaps, edited_pages if mode == 'edit' else None)
         if len(pages) != len(snaps):
             errors.append('page map count mismatch')
         if order.get('slide_count') is not None:
@@ -1278,6 +1577,32 @@ def run(args):
             checks['changed_parts_authorized'] = all( p['part'] in allowed_parts for p in checks.get('changed_parts', []))
             if not checks['changed_parts_authorized']:
                 errors.append('changes outside authorized slide/notes parts')
+            # Independent snapshot diff: only the declared text/notes fields may
+            # change inside the authorized pages. Written as durable evidence.
+            field_changes, unexpected = field_changes_between(src_snaps, snaps, res['changes'], set(edited_pages))
+            if unexpected:
+                errors.append('invalid_input: unexpected field changes beyond declared edits: '
+                              + '; '.join('%s:%s' % (x.get('slide'), x.get('field')) for x in unexpected[:6]))
+            scope_doc = edit_scope_document(res.get('case_id'), plan, res, src_snaps, checks,
+                                            edited_pages, allowed_parts)
+            scope_doc['declared_policy'] = {'pages': policy.get('pages'), 'fields': policy.get('fields')}
+            diff_doc = diff_report_document(res, checks, allowed_parts, field_changes, unexpected,
+                                            checks.get('untouched_pages_byte_identical', False),
+                                            checks.get('untouched_pages', []))
+            dump(out / 'edit_scope.json', scope_doc)
+            dump(out / 'diff_report.json', diff_doc)
+            checks['edit_scope'] = {'document': 'edit_scope.json', 'status': 'written',
+                                    'authorized_pages': scope_doc['authorized_pages'],
+                                    'authorized_fields': scope_doc['authorized_fields'],
+                                    'allowed_parts': scope_doc['allowed_parts'],
+                                    'outside_scope_byte_identical': bool(checks.get('untouched_pages_byte_identical'))}
+            checks['diff_report'] = {'document': 'diff_report.json', 'status': diff_doc['status'],
+                                     'changed_parts': len(diff_doc['changed_parts']),
+                                     'unauthorized_changed_parts': diff_doc['unauthorized_changed_parts'],
+                                     'field_changes': len(field_changes),
+                                     'unexpected_field_changes': len(unexpected),
+                                     'outside_scope_pages_byte_identical': diff_doc['outside_scope_pages_byte_identical'],
+                                     'in_scope_fields_only': diff_doc['in_scope_fields_only']}
         else:
             actual_layouts = [layout_name(pkg, layout_of(pkg, s['part'])) for s in snaps]
             checks['layout_names_match'] = actual_layouts == [p.get('layout') for p in pages]
@@ -1433,6 +1758,9 @@ def run(args):
         top_lim.extend(build_autofit_notes)
         top_lim.extend(untouched_notes_lims)
         top_lim.extend(unmapped_contract_lims)
+        for flag in (checks.get('ghost_deck') or {}).get('flags', []):
+            top_lim.append('Ghost-deck warning: slide %s title %r %s'
+                           % (flag.get('slide'), flag.get('title', ''), flag.get('issue', '')))
         for warn in preflight.get('warnings', []):
             if warn.get('kind') == 'cjk_font_fallback':
                 top_lim.append('CJK content uses Office script/theme fallback; ''verify glyphs visually.')
@@ -1468,6 +1796,21 @@ def run(args):
             errors.append('export withheld due to unsupported content: ' +
                           ', '.join(sorted({x for vals in blocked_pages.values() for x in vals})))
             rendered = {'status': 'withheld', 'reason': 'unsupported content in deck'}
+        elif structure_fail:
+            # Broken OOXML must be fixed before any export: never attach a PDF
+            # built from a package PowerPoint would repair or refuse.
+            res['export_artifact'] = None
+            res['preview_mode'] = None
+            checks['renderer'] = 'withheld-structure'
+            checks['preview_only'] = True
+            checks['preview_png'] = []
+            res['limitations'].append(
+                'Export withheld: OOXML structure check failed; fix the package and rerun.')
+            res['limitations'] = list(dict.fromkeys(res['limitations']))
+            for entry in mapping:
+                entry['checks']['preview_present'] = False
+                entry['checks']['did_not_export_invalid'] = True
+            rendered = {'status': 'withheld', 'reason': 'OOXML structure check failed'}
         else:
             rendered = render_deck(str(deck), str(pdf), str(out))
         if rendered.get('renderer_fallback'):
@@ -1544,6 +1887,11 @@ def run(args):
         errors[:] = res['exceptions']
         res['status'] = 'partial' if errors else status_token(order)
         _sync_contract_aliases(res, case)
+        if getattr(args, 'verify', False):
+            vinfo = verify_replay(root, out, res, args, case)
+            apply_verify_result(res, vinfo)
+            errors[:] = res['exceptions']
+            _sync_contract_aliases(res, case)
     except Exception as exc:
         errors.append(classify_exception(type(exc).__name__ + ': ' + str(exc)))
         _exception_fields(res, list(dict.fromkeys(errors)))
@@ -1558,6 +1906,6 @@ def run(args):
         except Exception:
             pass
     print(res['status'], errors)
-    if res['status'] == 'partial':
+    if res['status'] in ('partial', 'fail'):
         raise SystemExit(2)
 

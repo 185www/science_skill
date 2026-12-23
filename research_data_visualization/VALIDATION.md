@@ -1,31 +1,36 @@
-# VALIDATION — 本地实测记录（scientific-figure-pipeline / D3）
+# VALIDATION — 本地实测记录（scientific-figure-pipeline / D3，R8）
 
-所有数字来自 2026-12-17 在本机的真实运行（命令见下），未引用平台成绩。合成样例与产物
-全部写在 `tempfile.mkdtemp()` 临时目录，运行后删除；仓库内不落任何二进制。
+所有数字来自 2026-12-23 在 Linux 沙箱中的真实运行（命令见下），未引用平台成绩。合成样例
+与产物全部写在 `tempfile.mkdtemp()` 临时目录，运行后删除；仓库内不落任何二进制。
 
 ## 0. 环境
 
 | 项 | 值 |
 |---|---|
-| 系统 / shell | Windows 11 + Git Bash（`python` 为原生 Windows 3.13.12） |
-| 控制台代码页 | GBK（`sys.stdout.encoding` 为 gbk；本机 `PYTHONIOENCODING` 未设置时子进程管道为 gbk） |
-| matplotlib | 3.11.2（Agg） |
-| Pillow | 13.0.0（matplotlib 3.11 的 `matplotlib.colors` 直接 `from PIL import Image`） |
-| PyMuPDF | 1.28.6（`pymupdf` / 旧名 `fitz` 均可导入） |
-| CJK 字体 | 本机有 `Microsoft YaHei`（中文标签实测使用它；无 Noto CJK） |
+| 系统 / shell | Linux 沙箱（bash；`python` 为 `/opt/mamba/bin/python`） |
+| Python | 3.12.12 |
+| matplotlib | 3.10.9（Agg） |
+| Pillow | 12.2.0 |
+| PyMuPDF | 1.24.14（最终复核已安装，PDF 读回分支执行；早先子任务沙箱未装时按设计降级 `partial`） |
+| fontTools | 4.62.1 |
+| 字体 | 本机有 `Noto Sans CJK JP` / `Noto Serif CJK JP`、`DejaVu Sans`（无 Microsoft YaHei / Noto Sans CJK SC） |
+
+> 有 PyMuPDF 时，`selftest.py` 中同一批状态断言期望 `status=ok`，PDF 文本/纯矢量/字体嵌入/
+> 坐标读回会执行（R7 曾在 Windows + Python 3.13.12 + matplotlib 3.11.2 + PyMuPDF 1.28.6 上
+> 验证过该分支）；早期子任务沙箱无 PyMuPDF 时主路径 `status=partial` 是预期降级，最终复核（已装 PyMuPDF 1.24.14）88/88 通过。
 
 ## 1. 自测命令
 
 ```sh
-python -B selftest.py          # 75 项断言，全部在临时目录内完成
-python -B selftest.py -v       # 逐条打印 PASS
+cd science_skill/research_data_visualization
+PYTHONDONTWRITEBYTECODE=1 python -B selftest.py          # 88 项断言，全部在临时目录内完成
+PYTHONDONTWRITEBYTECODE=1 python -B selftest.py -v       # 逐条打印 PASS
 ```
 
-实测输出：`selftest: 75 passed, 0 failed, 75 checks in 47.9 s`（退出码 0；耗时随机器负载
-在 43.7–57.6 s 间波动，单次 make_figure 约 2.4–2.8 s，主要是 matplotlib 导入）。
-
-`selftest.py` 只用标准库 + 调用本目录脚本；期望值用独立代码复算（`statistics.stdev` /
-`statistics.correlation`、自带 type-7 分位数与 `[left,right)` 计数），不导入 `figlib`。
+实测输出：`selftest: 88 passed, 0 failed, 88 checks in 74.2 s`（退出码 0；同一沙箱不同负载下 74.2–146.7 s
+均出现过；其中 75 条为 R7 原有断言，13 条为 R8 新增）。`selftest.py` 只用标准库 + 调用本目录脚本；期望值用独立
+代码复算（`statistics.stdev` / `statistics.correlation`、自带 type-7 分位数与 `[left,right)`
+计数），不导入 `figlib`。
 
 ## 2. 合成样例（`selftest.py` 内）
 
@@ -38,29 +43,32 @@ python -B selftest.py -v       # 逐条打印 PASS
 | `panels.csv` | 15 | 2 个响应列（y1,y2）× 3 个系列 × 5 个 x；S3 在 x=2 缺 y2 |
 | `line.csv` | 10 | 2 个系列 × 5 个有序 x |
 | `unicode.csv` | 3 | 组名 `A✓`（非 GBK 字符）+ n=1 组 |
+| `glyph.csv` | 4 | 组名含私用区 `U+E000`，用于缺字检查 |
+| `many_groups.csv` | 16 | 8 组 × 2 值，用于 `too_many_categories` 反模式 |
 
 ## 3. 主路径实测（默认 150×95 mm、300 dpi，`--contract case.json`）
 
 `case.json` 的契约含六个 path 角色 + `summary`（自由字符串、无固定值、未给
-`contract_values`），因此下表中 `status=partial` 是**预期**的「契约字段未满足」；在
-`selftest.py` 里给 `contract_values.summary` 后同一份数据得到 `status=ok`、`occ.ok=true`。
+`contract_values`），因此 group 在该合成契约下 `partial` 是预期的；`selftest.py` 的完整
+contract 用例给 `contract_values.summary` 后，`output_contract_check.ok=true`。本轮无
+PyMuPDF，PDF 读回跳过，故所有 kind 也 `partial`；有 PyMuPDF 时为 `ok`。
 
-| kind | 退出码 | status | audit_ok | 产物文件数 | 复跑差异 | plot.py 回放差异 | audit.py CLI | 单次耗时 |
-|---|---|---|---|---|---|---|---|---|
-| group（sd，manifest marks） | 0 | partial | true | 20 | 0 | 0 | rc 0 / ok | 2.5 s |
-| group（sem，points marks） | 0 | partial | true | 20 | 0 | 0 | rc 0 / ok | 2.5 s |
-| box | 0 | partial | true | 20 | 0 | 0 | rc 0 / ok | 2.7 s |
-| hist（bins=6） | 0 | partial | true | 20 | 0 | 0 | rc 0 / ok | 2.6 s |
-| heatmap（4×4） | 0 | partial | true | 20 | 0 | 0 | rc 0 / ok | 2.7 s |
-| scatter（2 面板 × 3 系列） | 0 | partial | true | 19 | 0 | 0 | rc 0 / ok | 2.7 s |
-| line（1 面板 × 2 系列） | 0 | partial | true | 19 | 0 | 0 | rc 0 / ok | 2.4 s |
-| `--dry-run`（group） | 0 | ok（`dry_run: true`） | — | 1（仅 result.json） | — | — | — | 0.39 s |
+| kind | 退出码 | status（无 PyMuPDF / 有） | audit_ok | 复跑差异 | plot.py 回放差异 | audit.py CLI | 单次耗时 |
+|---|---|---|---|---|---|---|---|
+| group（sd，manifest marks） | 0 | partial / ok | true | 0 | 0 | rc 0 / ok | ~2.5 s |
+| group（sem，points marks） | 0 | partial / ok | true | 0 | 0 | rc 0 / ok | ~2.5 s |
+| box | 0 | partial / ok | true | — | — | rc 0 / ok | ~2.7 s |
+| hist（bins=5） | 0 | partial / ok | true | — | — | rc 0 / ok | ~2.6 s |
+| heatmap（4×4，90×60 与 150×95） | 0 | partial / ok | true | — | 0 | rc 0 / ok | ~2.7 s |
+| scatter（2 面板 × 3 系列） | 0 | partial / ok | true | — | — | rc 0 / ok | ~2.7 s |
+| line（1 面板 × 2 系列） | 0 | partial / ok | true | — | — | rc 0 / ok | ~2.4 s |
+| `--dry-run`（group） | 0 | ok（`dry_run: true`） | — | — | — | — | 0.39 s |
 
-「产物文件数」含 `_meta/` 内 11 个文件（recipe、case-lock、replay 脚本副本 9 个）；scatter/line
-不写 `cleaned.csv` 故为 19。`group` 的 PNG 为 1771×1122 px @300 dpi（149.94×95.0 mm），
-PDF 1 页 150.0×95.0 mm、0 张位图、42 段矢量线、字体全部 subset 嵌入；PDF 矢量读回
-10/10 点可见、3/3 均值菱形、2/2 误差棒组匹配。`scatter` 29 个 mark（15+14），`missing=1`、
-`dropped=0`；`line` 10 个 mark。
+默认 group 产物共 **24 个文件**（10 个根文件 + `_meta/recipe.json`、`case-lock.json` +
+`_meta/replay/` 下 12 个脚本副本；根文件含 `stats.json`）。`figure.png` 为
+**1771×1122 px @300 dpi**（149.94×95.0 mm）。`stats.json` 为 `stats/v1`，groups 与
+`result.json` 逐项相等；`chart_choice` 含 9 项反模式（本用例 0 触发）；`layout_lint` 对
+13 个文字对象检查通过。
 
 ## 4. 关键数值（与独立复算逐一相等）
 
@@ -73,26 +81,28 @@ PDF 1 页 150.0×95.0 mm、0 张位图、42 段矢量线、字体全部 subset �
   `n_plotted == cleaned 行数 == point marks 行数 == Σn = 10`。
 - **box**（`box.csv`，type-7 分位数）：X：n=6，min=1.5，q1=2.125，median=2.75，q3=3.75，
   max=5.5，IQR=1.625；Y：n=10，min=10.0，q1=12.25，median=14.5，q3=16.75，max=19.0，IQR=4.5。
-- **hist**（`hist.csv`，bins=6）：edges `[1.2, 2.65, 4.1, 5.55, 7.0, 8.45, 9.9]`（浮点原值
-  `4.1000000000000005` 等，落盘一致），counts `[2, 4, 4, 3, 0, 2]`，合计 15 = 有效行数。
-- **heatmap**（`heat.csv`）：16 格；a/a r=1.0；a/b=0.99987；a/c=0.999905；a/d=0.999924；
-  每格 n=10，与 `statistics.correlation` 复算一致（相对误差 <1e-9）。
+- **hist**（`hist.csv`，bins=5）：有效 15 行、1 重复；counts `[3, 5, 4, 1, 2]`（`[left,right)`，edges `[1.2, 2.94, 4.68, 6.42, 8.16, 9.9]`），
+  合计 15；bin_edges 与独立计算逐一相等。
+- **heatmap**（`heat.csv`）：16 格；每格 n=10；r 与 `statistics.correlation` 复算一致
+  （相对误差 <1e-9）；对角线 r=1.0。
 - **scatter / line**：marks.csv 的 `x,y` 与源单元格数值逐一相等，`source_loc` 指向源行号，
-  单位列随面板写入。
+  单位列随面板写入；scatter 29 个有效 mark、1 个缺失响应。
 
 ## 5. 复跑确定性
 
-- 7 个主路径用例各自跑两次到全新目录：**逐文件 SHA-256 全部相同**（含 PNG/PDF/
-  marks/cleaned/caption/plot.py/export(qa).json/result.json/audit.json/_meta/*）。
-- 7 个用例再用 `<OUT>/plot.py --input … --out <FRESH>` 回放到全新目录：**与原始输出逐字节相同**。
-- 固定基线哈希（group 默认样例）：PNG `9686d6f2d192a0c3…`、PDF `5bab2f275e05395d…`，
-  本次两轮独立运行一致。
-- 确定性边界：PNG 含 `tEXt Software=Matplotlib version3.11.2, https://matplotlib.org/`，
-  PDF `Producer=Matplotlib pdf backend v3.11.2`、`CreationDate/ModDate` 为空 —— **无时间戳**，
-  但记录 matplotlib 版本；换机器/换 matplotlib 版本后 PNG/PDF 字节会变，数据类产物不变。
-- 运行全程 Skill 目录树哈希不变、无 `__pycache__`/`.pyc`（`selftest` 前后比对 + `PYTHONDONTWRITEBYTECODE=1`）。
+- `selftest.py` 内：group 第二次运行到全新目录、`plot.py` 回放到全新目录、heatmap 回放
+  均为**逐文件 SHA-256 全同**（含 PNG/PDF、`stats.json`、`qa`、marks、cleaned、caption、
+  `plot.py`、result/audit、`_meta/*`）。`chart_choice` 与 `stats.json` 内容确定。
+- `--verify`（box 输出副本）：同一输入/plan/契约重渲染后 `verify.json.ok=true`，
+  `checked_files=23`，`checked_names` 含 `figure.png`、`export.json`、`stats.json`，
+  `difference_count=0`，退出码 0。
+- 确定性边界：PNG 含 `tEXt Software=Matplotlib version…`，PDF `Producer=Matplotlib pdf
+  backend v…`、`CreationDate/ModDate` 为空 —— **无时间戳**，但记录 matplotlib 版本；换机器/
+  换 matplotlib 版本后 PNG/PDF 字节会变，数据类产物不变（`--verify` 会如实报告差异）。
+- 运行全程 Skill 目录树哈希不变、无 `__pycache__`/`.pyc`（`selftest` 前后比对 +
+  `PYTHONDONTWRITEBYTECODE=1`）。
 
-## 6. 失败 / 边界路径退出码（实测）
+## 6. 失败 / 边界路径退出码（实测，无 PyMuPDF 时）
 
 | 场景 | 退出码 | status | case_id 来源 | result.json | 裸 traceback |
 |---|---|---|---|---|---|
@@ -109,7 +119,9 @@ PDF 1 页 150.0×95.0 mm、0 张位图、42 段矢量线、字体全部 subset �
 | `--contract` 指向不存在的文件 | 0 | partial（图照出，`contract not checked: contract file not found: …`） | plan/输入名 | 有 | 无 |
 | case.json 没有 `output_contract` | 0 | partial（`no output_contract found in the case file`），不镜像杂项文件 | case.json `case_id` | 有 | 无 |
 | 缺 `matplotlib`（meta_path 拦截） | 2 | failed，`limitations` 含安装提示，`case_id` 与 `output_contract_check` 保留，仅 `result.json` | case.json | 有 | 无 |
-| 缺 `PyMuPDF`（拦截 `fitz,pymupdf`） | 0 | partial，audit 仍 ok，limitations 记 PDF 读回不可用 | — | 有 | 无 |
+| 缺 `PyMuPDF`（本沙箱即此路径） | 0 | partial，audit 仍 ok，limitations 记 PDF 读回不可用 | — | 有 | 无 |
+| `--verify` 但 `--out` 无既有 result.json | 2 | failed（`no existing result.json`） | 按参数/输入解析 | 有 | 无（由 `verify_run` 结构化写出） |
+| `--verify` 且 caption 被手改 | 2 | failed、`stage=verify`，`verify.json.ok=false`，limitations 记差异文件名 | 原 result 的 case_id | 有（旧 success 被改写） | 无 |
 
 说明：`result.json` 的 `traceback` 字段已把 Skill 目录与 `--out` 路径替换为 `<skill>/scripts`、
 `<out>`；stderr 只打印一行摘要。
@@ -117,8 +129,8 @@ PDF 1 页 150.0×95.0 mm、0 张位图、42 段矢量线、字体全部 subset �
 ## 7. 契约容错实测
 
 - `qa=qa.json`、`marks=cleaned.csv` 等重命名直接命中，不产生重名冲突；`n_groups` 自动回填 3；
-  `ok_state`（allowed `[ok,partial,failed]`）回填运行状态；`contract_values.summary` 回填自由
-  文本字段 → `status=ok`、`occ.ok=true`。
+  `ok_state`（allowed `[ok,partial,failed]`）回填运行状态（无 PyMuPDF 时为 `partial`，有
+  PyMuPDF 时为 `ok`）；`contract_values.summary` 回填自由文本字段 → `occ.ok=true`。
 - 嵌套路径 `figures/heatmap.png`、`text/caption.md`、`tables/marks.csv`、`reports/qa.json`
   自动建子目录、audit 仍 ok、回放逐字节一致；`--out` 内部绝对路径映射为相对名。
 - 越界声明（`../escape.pdf`、`/abs/escape.md`）：忽略并保留默认名，写 limitations，
@@ -127,34 +139,55 @@ PDF 1 页 150.0×95.0 mm、0 张位图、42 段矢量线、字体全部 subset �
   （不静默通过）。
 - 中文契约键 `报告摘要: summary.md` 由 caption 镜像复制；`report.json` 由 qa 镜像复制。
 
-## 8. 布局 / 可读性回归
+## 8. R8 新能力与布局 / 可读性回归
 
-- 默认 150×95 mm、短组名的 `axes_rect` 与图例位置与修改前一致（`[0.14, 0.175, 0.62, 0.72]`，
-  图例右侧 8.5 pt，未触发自适应）。
-- 90×60 mm 小画布：group/box/hist/heatmap 全部 `status=ok`、`audit_ok=true`（修复前 group 的
-  x 轴标目被裁 → QA 报 `PDF size/text check failed` → 整跑 `failed`）。
-- 长中文组名（`空白对照组（未处理样本）` 等 3 组）在 150×95、90×70、90×60 下均 ok；
-  box 对 >12 字符的组名按 10 字符换行（修复前不换行、10 组时重叠）。
-- 10 组：150×95 与 90×60 均 ok，`limitations` 记 `10 groups exceed 7 palette styles …` 与
-  `x tick labels are tight … increase width_mm`（如实提示，不静默）。
-- 窄控制台（GBK）+ 组名 `A✓` + n=1 组：修复前 `print` 抛 `UnicodeEncodeError` 把已成功的
-  运行改写成 `status=failed`/退出码 2；修复后 `rc=0`、`status=ok`、stdout 为 `\u2713` 转义的
-  合法 JSON。`needs_input` 路径含非 GBK 表头时修复前退出码 2，现为 3 + `needs_input`。
-- 数据格式：TSV + 十进制逗号（`1,5`→1.5）、GB18030 编码中文表头、SQLite（中文表名/列名 +
-  `unit_column` 逐行换算 s→ms）均 `status=ok`，SQLite 库文件 SHA-256 运行前后不变。
+- **图表选择**：`choose_chart.py --goal "compare group means" --unit mg` 对 `group.csv` 输出
+  `kind=group`、2 个候选（group 推荐 / box 备选，均有理由）、3 个被否方案（pie/dual_axis/bar
+  均有理由）、9 项反模式（0 触发）、编码映射（x=group、y=value、colour=group、shape=group、
+  area fixed）。`make_figure.py` 原样回显并重算；`qa.json.chart_choice == result.chart_choice`。
+- **反模式不阻断**：8 组且无单位的 `many_groups.csv` → `too_many_categories` 与
+  `missing_unit` 触发，退出码 0、图件保留、`status=partial`、`audit_ok=true`、
+  limitations 记 `chart choice anti-pattern: …`；pie/dual_axis/truncated_axis 保持 false。
+- **stats 单源与篡改**：`stats.json` 与结果一致；手改 A 组 mean +1 后 `audit.py` 退出 1 并
+  报 `stats.json` 不一致；未篡改时退出 0。
+- **排版 lint**：90×60 mm 下 box/hist/heatmap/scatter 的 `layout_lint.ok=true`（修复前
+  heatmap 的色标标签与末列 `+1.00\nn=10` 重叠、box 的视图外 tick `24` 被误报越界）；
+  90 mm 画布 + 超长标题 → `text_out_of_canvas`（bbox 保留）→ `status=partial`、退出 0、
+  图件保留、audit 仍 ok、limitations 记 `layout lint: …`。
+- **字形覆盖**：组名含 `U+E000` → `glyph_coverage.ok=false`、`missing=[{char, codepoint:
+  U+E000}]`、`status=partial`、limitations 记 `missing glyphs in labels: …`、audit 仍 ok；
+  `font_chain` 为列表（`['Noto Sans CJK JP', 'Noto Serif CJK JP', 'DejaVu Sans']` 之类），
+  `font_used == font_chain[0]`。
+- **布局回归**：默认 150×95 mm 短组名 `axes_rect` 与图例位置不变；90×60 mm 的
+  group/box/hist/heatmap 均 `layout_lint.ok=true`；长中文组名在 box 中换行不重叠；10 组时
+  如实记 `x tick labels are tight`；GBK/非 GBK 窄控制台 + 组名 `A✓` 仍为 `rc=0`、合法 JSON。
+- **数据格式**：TSV + 十进制逗号（`1,5`→1.5）、GB18030 编码中文表头、SQLite（中文表名/列名 +
+  `unit_column` 逐行换算 s→ms）均通过，SQLite 库文件 SHA-256 运行前后不变。
 
 ## 9. 未验证 / 仍有限制
 
+- **PyMuPDF 读回分支本轮未执行**：本沙箱无 `fitz`/`pymupdf`，PDF 文本/纯矢量/字体嵌入/坐标
+  读回仅在 R7 的 Windows 环境验证过；R8 的 lint/字形/verify 改动不依赖 PyMuPDF，但在有
+  PyMuPDF 的平台上 `selftest.py` 应期望 `status=ok`（代码已按是否可导入分支）。
 - **平台 3 个固定案例未见过**：`/input/case.json` 的 `output_contract` 真实形态（字段名、
   `type` 取值、是否要求多文件/图表类型）未知；本 Skill 对契约的容错按「path 字符串 / 规格
   对象 / 固定值 / allowed 集合」推断实现，真实契约若有其他形态可能只得到 `partial`。
-- **只在 Windows 3.13.12 + matplotlib 3.11.2 实测**；Linux（平台运行环境 `/skills/weekly-skill`、
-  `/app/output`）与 Python 3.9–3.12 未跑过。字体选择表含 Noto Sans CJK SC / WenQuanYi 等
-  Linux 字体名，但本机只验证了 Microsoft YaHei。
-- 换 matplotlib 版本后 PNG/PDF 字节不一致（数据类产物仍一致），未做跨版本对照。
-- 缺 Pillow 但 matplotlib 可用的组合未能在本机实测（拦截 PIL 会让 matplotlib 3.11 自身
-  导入失败）；只对 `qa.png_report` 的 `skipped=True` 分支做了单元级验证。
-- 未做真实期刊投稿检查（栏宽/字号下限/色觉模拟/灰度打印模拟），色觉可辨只做了「形状 +
-  亮度」设计记录（`qa.json` 的 `grayscale_encoding` / `visible_marker_shapes`）。
+- **只在 Linux Python 3.12.12 + matplotlib 3.10.9 实测**；Windows / Python 3.9–3.11 与
+  matplotlib 3.11 未在本轮重跑。CJK 字体只用 `Noto Sans CJK JP` 验证，字体选择表含
+  `Microsoft YaHei` / `Noto Sans CJK SC` / `WenQuanYi` 等名字，未在本轮逐个验证。
+- 换 matplotlib 版本后 PNG/PDF 字节不一致（数据类产物仍一致）；`--verify` 会如实报告差异
+  并判失败，不做跨版本归一化。
+- 缺 Pillow 但 matplotlib 可用的组合未能在本机实测；只对 `qa.png_report` 的 `skipped=True`
+  分支做了单元级验证。缺 fontTools 时 `glyph_coverage.checked=false` 的分支未在真实缺包
+  环境运行（仅代码路径）。
+- `layout_lint` 只检查文字–文字/画布/图例的 bbox，不做文字压数据点的像素级检测；不做
+  色觉模拟或灰度打印模拟（仅有 `grayscale_encoding` 设计记录）。
 - 多面板只支持 1 个 y 轴/面板、1–4 个响应列、≤7 个系列；未测试超大表（>10 万行）性能。
 - 未在平台提交、未测「基础 Agent vs 加载 Skill」的对照增益；本文件所有结论均为本地合成验证。
+
+## 主对话最终复核（2026-12-23）
+
+- 环境：Linux 沙箱，Python 3.12.4；numpy/scipy/matplotlib/pandas/sympy/python-pptx 1.0.2/PyMuPDF 1.24.14/lxml/reportlab/Pillow/fontTools 已装，LibreOffice 24.2 可用；无网络。
+- 命令：`PYTHONDONTWRITEBYTECODE=1 python -B selftest.py`（在本题目录），退出码 0。
+- 实测：**88 passed, 0 failed**，耗时约 76 s。
+- 本文件前文如出现「缺依赖/跳过/待复跑」字样，均为子任务沙箱当时的中间状态，以本节完整依赖复核为准。

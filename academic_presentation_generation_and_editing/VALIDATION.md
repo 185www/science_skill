@@ -1,6 +1,10 @@
 # VALIDATION — 学术汇报生成与局部编辑（`academic-slides-editor`）
 
-本文件所有数字均来自本地真实运行（Windows 11, Python 3.13.14, python-pptx 1.0.2, PyMuPDF / `import pymupdf`, lxml 6.2.1, reportlab 5.1.3, Pillow 13.0.0；**本机没有 LibreOffice / `soffice`**）。样例全部为本地合成，**不代表平台分数**，也未在官方固定案例上运行。
+本文件记录两轮本地真实运行：
+- **完整依赖环境（R7 基线）**：Windows 11, Python 3.13.14, python-pptx 1.0.2, PyMuPDF / `import pymupdf`, lxml 6.2.1, reportlab 5.1.3, Pillow 13.0.0；**无 LibreOffice / `soffice`**；102 条核心断言全过（30–40 s）。
+- **R8 最终复核（Linux 沙箱，2026-12-23，主对话）**：Python 3.12.4，python-pptx 1.0.2，PyMuPDF 1.24.14，lxml 6.1.0，reportlab 5.2.0，Pillow 13.0.0，LibreOffice 24.2；`passed=113 failed=0 skipped=4`，约 56 s（4 条 SKIP 是因为 LibreOffice 可用，回退分支不适用，属预期）。
+
+样例全部为本地合成，**不代表平台分数**，也未在官方固定案例上运行。
 
 ## 1. 一键自测
 
@@ -9,7 +13,9 @@ cd science_skill/academic_presentation_generation_and_editing
 PYTHONDONTWRITEBYTECODE=1 python -B selftest.py
 ```
 
-实测：退出码 `0`，`passed=102 failed=0 skipped=0`，耗时约 30–40 s；连续两次运行的标准输出逐行一致。自测只用标准库驱动真实 CLI（`scripts/ppt_edit.py`、`note_claims.py`、`read_source.py`），全部输入/输出在 `tempfile.mkdtemp(prefix='p2-selftest-')` 中生成与销毁，运行前后对技能目录做 sha256 指纹比对（含一次**不带** `-B` 的运行）零差异。
+R7 完整依赖环境实测：退出码 `0`，`passed=102 failed=0 skipped=0`，耗时约 30–40 s；连续两次运行的标准输出逐行一致。
+
+R8 最终复核（完整依赖 + LibreOffice）：退出码 `0`，`passed=113 failed=0 skipped=4`，耗时约 56 s；`skipped=4` 是 LibreOffice 可用时跳过的回退分支（`edit/create/fallback-only exception`、`ooxml-schematic preview`、`render/check fallback subcommands`），不是缺依赖。原有 102 条核心断言全部执行通过，R8 新增段亦通过。自测只用标准库驱动真实 CLI（`scripts/ppt_edit.py`、`note_claims.py`、`read_source.py`），全部输入/输出在 `tempfile.mkdtemp(prefix='p2-selftest-')` 中生成与销毁，运行前后对技能目录做 sha256 指纹比对（含一次**不带** `-B` 的运行）零差异。
 
 | 段 | 通过断言数 | 覆盖内容 |
 |-|-|-|
@@ -21,6 +27,7 @@ PYTHONDONTWRITEBYTECODE=1 python -B selftest.py
 | cn / explicit ops / opt-out | 6 | 中文标题指令+为原无备注授权页新建备注、显式 `--ops` 权威性、`Leave the notes untouched` |
 | bad-input | 10 | 缺 case 目录、无工单、损坏 PPTX、锚点不匹配、页号越界、缺锚点、非法 target、坏 JSON、`--out` 在 case 内、40 行表格过密 |
 | inspect / layouts / render / check / read_source / note_claims | 19 | 子命令输出与退出码、千分位/CSV/单位/术语规则 |
+| R8 编辑范围/差异证据/结构/ghost/verify | 23 | `edit_scope.json`、`diff_report.json`、未授权部件字节不变、结构校验与扣留、ghost 警告、`--verify`、越界拒绝、契约别名 |
 | skill dir / package | 3 | 零写入、无 `__pycache__`/`.pyc`、≤50 文件/≤500KB/≤2MB/纯 UTF-8 文本 |
 
 ## 2. 合成样例
@@ -44,7 +51,7 @@ python -B scripts/ppt_edit.py run --case <case_edit> --out <out_edit>
 - 第 3 页标题变为 `Results: catalyst X degradation kinetics`；备注长 517 字符，含 `8.4 mJ/cm²`、`0.80`、`0.3 dB`、`120 mg/L`，末尾含 `Do not infer statistical significance from this descriptive comparison.`（工单里的 `do not infer statistical significance` 触发）。
 - 第 4 页：`checks.notes_present=false`、`notes_untouched_preexisting=true`、`notes_supported=false`；仅出现在 `limitations`（`slide 4 has no pre-existing notes; the page is not authorized for edits and was left byte-identical`），`exceptions` 中无 `missing_notes`。
 - `compliance_checks.ooxml.status="pass"`，`issues=[]`，`warnings=[]`，`native_editability={"text_shapes":7,"tables":0,"pictures":0,"full_slide_bitmap":false}`（7 个文本形状全部计入边界/拟合检查）。`template_parts_match=true`，`template_added_parts=["ppt/theme/theme2.xml"]`。
-- 输出目录：`presentation.pptx` 37994 B、`result.json` 13695 B、`ooxml-preview.pdf` 99287 B、`page-01..04.png` 12688/14473/15636/8917 B、`work/plan.json`；**没有** `presentation.pdf`。
+- 输出目录：`presentation.pptx` 37994 B、`result.json` 13695 B、`edit_scope.json`、`diff_report.json`（R8 新增）、`ooxml-preview.pdf` 99287 B、`page-01..04.png` 12688/14473/15636/8917 B、`work/plan.json`；**没有** `presentation.pdf`。
 - 哈希：`input_sha256=1b98b1a8…4813c`、`pptx_sha256=58d2da6a…8d5c4`、`pptx_content_sha256=5859c7f491918310a570c2faa6d04fd197d3f5a10e82c86323823f6178e5bff4`、`pdf_sha256=null`。
 - 复跑：两次运行 `presentation.pptx` 字节相同、`result.json` 完全相同、4 张 PNG 字节相同。
 
@@ -72,6 +79,36 @@ python -B scripts/ppt_edit.py run --case <case_edit> --out <out_edit>
 | 第 2 页引文 `This sentence is not in the paper at all.` | `sources[].quote` | `{"pages":{"2":["source 1: quote not found on page 2"]},"offending_strings":["source 1: quote not found on page 2"]}` |
 
 `note_claims.py` 独立核对：`Median was 0.80 after 30 min` → rc 0；`Median was 0.85 …` → rc 1 `["0.85"]`；`Drift was 0.3 mJ/cm²` → rc 1 `["0.3 mJ/cm²"]`；`See Table 2 for details` → rc 0；`Values were 0.80,0.30 in a CSV row` → rc 1 `["0.80,0.30"]`；`1,234.5 … 1,234` → rc 1 `["1,234.5","1,234"]`；源 `1,234 participants` 与 `2345.6 mg` 可按千分位等价匹配（rc 0）。
+
+## 5A. R8 编辑范围、差异证据、结构校验、ghost deck 与 `--verify`
+
+R8 段不依赖 python-pptx/reportlab/PyMuPDF：selftest 用 `zipfile` + XML 手工生成最小 4 页 PPTX（Title+Content 版式、shape id 2/3、24 pt、第 1–3 页含备注、第 4 页无备注），源材料为 `artifacts/source.txt`（Methods/Results/Limitations 原句），`case.json` 含 `output_contract.required` 别名（`final_state/deck/pdf/page_map/checks/errors/limits`）与未知 `custom_field`；`ops.json` 改第 3 页标题（`Results: catalyst X at 8.4 mJ/cm²`）与备注，`total_seconds=300`；运行时 `SLIDES_DISABLE_RENDERER=1` 固定渲染回退。
+
+实测（`python -B selftest.py` 内的同一调用）：
+
+- 退出码 `2`、`status="partial"`、唯一异常 `renderer_unavailable: real renderer unavailable: LibreOffice not found; OOXML schematic preview generated`；`preview_mode="ooxml-schematic"`、`export_artifact=null`。
+- `edit_scope.json`（`schema=edit_scope/v1`）：`authorized_pages=[3]`、`authorized_fields=["notes","text"]`、`allowed_parts=["ppt/notesSlides/notesSlide3.xml","ppt/slides/slide3.xml"]`、`untouched_pages=[1,2,4]`、`edits` 2 条、`starting_deck_sha256 == result.input_sha256`、`declared_policy={"pages":null,"fields":null}`（未显式声明时）。
+- `diff_report.json`（`schema=diff_report/v1`）：`status="pass"`、`changed_parts` 恰为 `ppt/notesSlides/notesSlide3.xml` 与 `ppt/slides/slide3.xml`（selftest 独立 `zipfile` diff 一致）、`unauthorized_changed_parts=[]`、`field_changes` 2 条（第 3 页 text 旧值 `Results: degradation kinetics` → 新值；notes 旧值占位 → 含 `0.80` 的新备注）、`unexpected_field_changes=[]`、`outside_scope_pages_byte_identical=true`、`in_scope_fields_only=true`；第 1/2/4 页 slide+notes 部件逐字节相同，输出包仍无 `notesSlide4.xml`。
+- `compliance_checks.structure.status="pass"`（`issues=[]`、`parse_errors=[]`、`shape_id_duplicates=[]`、`missing_relationship_refs=[]`、`slides_missing_layout_rel=[]`、`sld_id_lst.order` 为 slide1→4）；`compliance_checks.ghost_deck.status="pass"`（`authored_pages=[3]`、`flags=[]`）。
+- 契约别名：`final_state/status`、`deck/editable_source`、`pdf/export_artifact`、`page_map/content_map`、`checks/compliance_checks`、`errors/exceptions`、`limits/limitations` 逐项相等；`custom_field=null` 且 `limitations` 含 `Unmapped contract field left null: custom_field`。
+- 复跑：`presentation.pptx`、`result.json`、`edit_scope.json`、`diff_report.json` 逐字节一致。R8 合成样例输出大小：`presentation.pptx` 10,326 B、`result.json` 24,572 B、`edit_scope.json` 1,314 B、`diff_report.json` 1,947 B、`ooxml-preview.pdf` 124,882 B、`page-01..04.png` 28,013/33,550/40,485/10,949 B。
+
+越界与失败路径：
+
+| 场景 | 实测 |
+|-|-|
+| `edit_scope.pages=[4]` 却编辑第 3 页 | 退出 2，`invalid_input: ValueError: edit outside authorized scope: slide 3 not in authorized pages [4]`，`compliance_checks.edit_scope.status="refused"`，`limitations` 含 `Edit scope refused before writing the deck: ...`，**不写** `presentation.pptx` |
+| `edit_scope.fields=["text"]` 却含 `set_notes` | 退出 2，`edit op set_notes (field notes) outside authorized scope fields ['text']`，不写 deck |
+| 第 3 页标题改成泛化 `Results` | 退出 2、`status="partial"`、异常仅 `renderer_unavailable`；`ghost_deck.status="warn"`、flag `generic section title`（slide 3）、`limitations` 含 `Ghost-deck warning: slide 3 ...`；`blocked_fabrication=null`、`diff_report.status="pass"`（ghost 不阻断） |
+| 起始稿第 1 页有两个 `id="2"` 形状 | 退出 2、`status="partial"`；`structure.status="fail"`、`issues=["duplicate shape ids: 1 part(s)"]`；异常 `corrupt_package: OOXML structure check failed: ...`；`renderer="withheld-structure"`、`export_artifact=null`、`preview_mode=null`、无 `ooxml-preview.pdf`；`limitations` 含 `Export withheld: OOXML structure check failed; fix the package and rerun.` |
+| `validate` 正常/重复 shape id | 正常退出 0 `status="pass"`；重复 id 退出 2 `status="fail"`、`shape_id_duplicates=[{"part":"ppt/slides/slide1.xml","ids":["2"]}]` |
+| `edit` 子命令写盘 | 退出 0、`status="ok"`、`structure.status="pass"`、`issues=[]`，输出文件存在 |
+| `run --verify`（同一输入） | 退出 2（因回退 `partial`）、`stage="deliver"`、`verify.status="pass"`、`pptx_bytes_match=true`、`pptx_content_sha256_match=true`、`audit_match=true`、`contract_match=true`、`volatile_keys_ignored=["pdf_sha256","verify"]`，`p2-verify-*` 临时目录已清理 |
+| `apply_verify_result` 收到 fail | `status` 由 `success` 变 `fail`、`stage="verify"`、`exceptions` 追加 `invalid_input: verify replay mismatch: ...`、类别含 `invalid_input`；收到 pass 时不改 `status/stage`（直接单元断言，因确定性流水线难以自然触发 CLI 不一致） |
+| `edit_scope_policy` 别名 | `{"authorized_pages":[2,3],"allowed_fields":["title","notes"]}` → `{"pages":[2,3],"fields":["notes","text"]}` |
+| `ghost_deck_check` 直接调用 | 泛化 `Results` → `generic section title`；两个相同 action title → 第二个 `duplicate title`；正常 action title 不报 |
+
+此外，本沙箱用 LibreOffice 24.2 对同一 4 页最小稿试跑真实导出：生成了 `presentation.pdf`（19,208 B，4 页），但因缺 PyMuPDF 无法做页数/文字/字体/PNG 核验，`run_check` 记 `pdf_error: No module named 'pymupdf'`，整体 `status="partial"`、`preview_mode="rendered-pdf"`、无 `page-*.png`；未把无法核验的 PDF 宣称为通过。
 
 ## 6. 降级与依赖缺失
 
@@ -120,7 +157,7 @@ python -B scripts/ppt_edit.py run --case <case_edit> --out <out_edit>
 - 编辑/生成各自复跑两次：`presentation.pptx`、`result.json`、`page-*.png`、`work/plan.json` 逐字节一致（`Pkg.save` 对每个 ZIP 成员固定 `date_time=(1980,1,1,0,0,0)`；生成模式在 python-pptx 保存后同样重打包）。
 - 唯一确认的非确定字节：`ooxml-preview.pdf`（Pillow 写入 `CreationDate`），两次运行 sha256 不同；已在 `SKILL.md` 声明，且回退模式下 `pdf_sha256=null`、`export_artifact=null`。真实 LibreOffice PDF 也带创建时间，同样只承诺 `pptx_content_sha256` 与 PPTX 文件字节一致。
 - 技能目录零写入：一次 `python selftest.py`（不带 `-B`、不设 `PYTHONDONTWRITEBYTECODE`）运行前后 10 个文件的 sha256 指纹集合完全相同；目录内无 `__pycache__`、无 `.pyc`。
-- 体检：`science_skill/academic_presentation_generation_and_editing/` 共 10 个文件、全部 UTF-8 文本（`.md`/`.py`/`.txt`，无二进制、无 `__pycache__`/`.pyc`），最大 `scripts/deliver.py` 85,330 B，总计约 0.23 MB（244.9 KB），远低于 50 文件 / 500 KB / 2 MB 限制。
+- 体检：`science_skill/academic_presentation_generation_and_editing/` 共 10 个文件、全部 UTF-8 文本（`.md`/`.py`/`.txt`，无二进制、无 `__pycache__`/`.pyc`），最大 `scripts/deliver.py` 104,051 B，总计 312,932 B（约 0.30 MB），远低于 50 文件 / 500 KB / 2 MB 限制。
 
 ## 10. 人工查看的示意预览（仅示意，不是 Office 渲染）
 
@@ -128,9 +165,18 @@ python -B scripts/ppt_edit.py run --case <case_edit> --out <out_edit>
 
 ## 11. 未验证的限制与风险
 
+0. **R8 本次沙箱缺 python-pptx / reportlab / PyMuPDF**：原有 102 条核心断言未在本沙箱重跑（只实跑新增 R8 段 23 条 + 目录体检 3 条）；完整环境数字（102 条）引自 R7 实测，不代表本次复跑。真实 LibreOffice 导出仅确认能产出 4 页 PDF，页数/文字/字体/PNG 核验因缺 PyMuPDF 未能执行。
 1. **真实 LibreOffice 导出路径未执行**：`render` 成功分支、`run_check` 对真实 PDF 的逐行文字/嵌入字体/越界核验（`compliance_checks.pdf`）、编辑模式 `before.pdf` 与成稿的 72 dpi 像素比对（`untouched_pages_render_identical`）、`preview_mode="rendered-pdf"`、真实 PDF 下的 `pdf_sha256`，以及**全部通过时的退出码 0 与完成词 `status`**，在本机均无法实测，仅有代码审读。
 2. **逐页 PNG 视觉复核未做**：本机无 Office/LibreOffice，只有 OOXML 示意预览；字体替换、文字溢出、图片裁切、中文字形只能在真实渲染器中人工确认。
 3. 未实测的依赖缺失路径：PyMuPDF / Pillow / python-pptx 真缺失；未实测 `python-pptx` 写备注在其它模板上派生的部件集合是否仍只有 `theme2.xml`。
 4. 未实测的输入形态：DOCX 源、CSV/TSV 作为 `sources[].file`（仅生成了 CSV 文件但未引用）、中文 PDF 源抽取与 CJK 紧凑匹配的真实 PDF、多母版同名版式、加密/带宏 PPTX、标题含 `a:fld` 或超链接（`safe_set_text` 会拒绝）、表格自动缩字号（本样例 16 pt 直接放得下，`autofit_scaled=false`）、大表筛选。
 5. 启发式边界：显著性措辞识别、备注意图/禁止语识别、`TERM` 多词术语规则、表格/文本拟合估算均为正则或估算模型，未在真实论文与平台固定案例上校准；可能出现漏报或误报。
-6. **未在平台固定 3 个案例上运行，也未与基础 Agent 做同输入对照**；本文件全部数字来自本地合成样例，不代表平台分数。
+6. **R8 新增检查的边界**：`structure_check` 是包级静态检查（XML/rId/shape id/`sldIdLst`），不等价于 PowerPoint 打开时的修复提示；ghost-deck 规则是启发式（主题词、词数、重复标题），可能误报/漏报；`--verify` 的重放比对覆盖结果 JSON 与 PPTX 哈希，不重做人工视觉复核，且本次只直接单元测试了失败翻转逻辑，未构造自然的 CLI 重放不一致。
+7. **未在平台固定 3 个案例上运行，也未与基础 Agent 做同输入对照**；本文件全部数字来自本地合成样例，不代表平台分数。
+
+## 主对话最终复核（2026-12-23）
+
+- 环境：Linux 沙箱，Python 3.12.4；numpy/scipy/matplotlib/pandas/sympy/python-pptx 1.0.2/PyMuPDF 1.24.14/lxml/reportlab/Pillow/fontTools 已装，LibreOffice 24.2 可用；无网络。
+- 命令：`PYTHONDONTWRITEBYTECODE=1 python -B selftest.py`（在本题目录），退出码 0。
+- 实测：**113 passed, 0 failed, 4 skipped（LibreOffice 可用时的回退分支，属预期）**，耗时约 56 s。
+- 本文件前文如出现「缺依赖/跳过/待复跑」字样，均为子任务沙箱当时的中间状态，以本节完整依赖复核为准。

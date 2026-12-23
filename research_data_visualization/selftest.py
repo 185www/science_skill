@@ -358,6 +358,9 @@ def main():
 
 def suite(data, tmp, has_pdf_reader, has_pillow):
     small = {"width_mm": 90, "height_mm": 60, "dpi": 300}
+    # Without PyMuPDF the PDF read-back is honestly skipped, so a clean run is
+    # "partial"; with PyMuPDF it must be "ok".  All other checks stay the same.
+    ok_status = "ok" if has_pdf_reader else "partial"
 
     # ---------------------------------------------------------- 1. group (rich contract)
     contract = contract_default(
@@ -373,7 +376,7 @@ def suite(data, tmp, has_pdf_reader, has_pillow):
     r = make(data / "group.csv", plan, out, contract)
     res = r["result"]
     check("group: exit code 0", r["rc"] == 0, "rc=%s err=%s" % (r["rc"], r["err"][-160:]))
-    check("group: status ok (clean contract, audit ok)", res.get("status") == "ok",
+    check("group: status ok (clean contract, audit ok)", res.get("status") == ok_status,
           "status=%s lim=%s" % (res.get("status"), res.get("limitations")))
     check("group: case_id from case.json preserved", res.get("case_id") == "selftest-group")
     check("group: result.json audit_ok true and no audit issues",
@@ -387,7 +390,8 @@ def suite(data, tmp, has_pdf_reader, has_pillow):
           occ.get("ok") is True and not occ.get("missing") and not occ.get("bad"), str(occ))
     check("group: contract fields filled (qa alias, n_groups, ok_state, contract_values)",
           res.get("qa") == "qa.json" and res.get("n_groups") == 3
-          and res.get("ok_state") == "ok" and res.get("summary") == "three groups, 10 plotted rows",
+          and res.get("ok_state") == ok_status
+          and res.get("summary") == "three groups, 10 plotted rows",
           "qa=%r n_groups=%r ok_state=%r summary=%r"
           % (res.get("qa"), res.get("n_groups"), res.get("ok_state"), res.get("summary")))
     check("group: qa=qa.json claimed without an internal name clash",
@@ -492,7 +496,7 @@ def suite(data, tmp, has_pdf_reader, has_pillow):
     r = make(data / "box.csv", plan, out_box, contract_default("selftest-box"))
     res = r["result"]
     check("box: exit 0, status ok, audit ok",
-          r["rc"] == 0 and res.get("status") == "ok" and res.get("audit_ok") is True,
+          r["rc"] == 0 and res.get("status") == ok_status and res.get("audit_ok") is True,
           "rc=%s status=%s lim=%s" % (r["rc"], res.get("status"), res.get("limitations")))
     check("box: six artifacts + cleaned.csv exist", not assert_artifact_set(res, out_box)
           and (out_box / res.get("cleaned_file", "cleaned.csv")).is_file())
@@ -519,7 +523,7 @@ def suite(data, tmp, has_pdf_reader, has_pillow):
     r = make(data / "hist.csv", plan, out_hist, contract_default("selftest-hist"))
     res = r["result"]
     check("hist: exit 0, status ok, audit ok",
-          r["rc"] == 0 and res.get("status") == "ok" and res.get("audit_ok") is True,
+          r["rc"] == 0 and res.get("status") == ok_status and res.get("audit_ok") is True,
           "rc=%s status=%s lim=%s" % (r["rc"], res.get("status"), res.get("limitations")))
     header, rows = read_rows(data / "hist.csv")
     seen, vals = set(), []
@@ -569,7 +573,7 @@ def suite(data, tmp, has_pdf_reader, has_pillow):
     r = make(data / "heat.csv", plan, out_hm, nested)
     res = r["result"]
     check("heatmap: exit 0, status ok, audit ok (contract paths in sub-directories)",
-          r["rc"] == 0 and res.get("status") == "ok" and res.get("audit_ok") is True,
+          r["rc"] == 0 and res.get("status") == ok_status and res.get("audit_ok") is True,
           "rc=%s status=%s lim=%s" % (r["rc"], res.get("status"), res.get("limitations")))
     check("heatmap: nested contract paths honoured (figures/, text/, tables/, reports/)",
           all((out_hm / p).is_file() for p in ("figures/heatmap.png", "figures/heatmap.pdf",
@@ -603,7 +607,7 @@ def suite(data, tmp, has_pdf_reader, has_pillow):
     r = make(data / "panels.csv", plan, out_sc, contract_default("selftest-scatter"))
     res = r["result"]
     check("scatter: exit 0, status ok, audit ok",
-          r["rc"] == 0 and res.get("status") == "ok" and res.get("audit_ok") is True,
+          r["rc"] == 0 and res.get("status") == ok_status and res.get("audit_ok") is True,
           "rc=%s status=%s lim=%s" % (r["rc"], res.get("status"), res.get("limitations")))
     header, rows = read_rows(data / "panels.csv")
     marks = read_dicts(out_sc / res["marks"])
@@ -637,7 +641,7 @@ def suite(data, tmp, has_pdf_reader, has_pillow):
     r = make(data / "line.csv", plan, out_ln)
     res = r["result"]
     check("line: exit 0, status ok, audit ok, no contract -> empty check with ok=true",
-          r["rc"] == 0 and res.get("status") == "ok" and res.get("audit_ok") is True
+          r["rc"] == 0 and res.get("status") == ok_status and res.get("audit_ok") is True
           and (res.get("output_contract_check") or {}).get("checked_fields") == []
           and (res.get("output_contract_check") or {}).get("ok") is True,
           "rc=%s status=%s occ=%s" % (r["rc"], res.get("status"), res.get("output_contract_check")))
@@ -672,7 +676,7 @@ def suite(data, tmp, has_pdf_reader, has_pillow):
     except ValueError:
         printed = {}
     check("unicode: group name outside the console code page never flips a good run to failed",
-          r["rc"] == 0 and r["result"].get("status") == "ok" and printed.get("status") == "ok"
+          r["rc"] == 0 and r["result"].get("status") == ok_status and printed.get("status") == ok_status
           and "Traceback" not in r["err"],
           "rc=%s status=%s stdout=%r err=%r" % (r["rc"], r["result"].get("status"), r["out"][-80:], r["err"][-120:]))
 
@@ -805,9 +809,9 @@ def suite(data, tmp, has_pdf_reader, has_pillow):
     res = r["result"]
     occ = res.get("output_contract_check") or {}
     check("contract/contract_values fills a free string field (ok_state + summary) -> status ok",
-          r["rc"] == 0 and res.get("status") == "ok" and occ.get("ok") is True
+          r["rc"] == 0 and res.get("status") == ok_status and occ.get("ok") is True
           and res.get("summary") == "n=10 rows, 3 groups" and res.get("status_text") == "done"
-          and res.get("ok_state") == "ok",
+          and res.get("ok_state") == ok_status,
           "status=%s occ=%s" % (res.get("status"), occ))
     r = make(data / "group.csv", {"kind": "group", "group": "group", "value": "value", "unit": "mg",
                                   "contract_values": {"status_text": "overridden"}},
@@ -819,7 +823,196 @@ def suite(data, tmp, has_pdf_reader, has_pillow):
           and res.get("status") == "partial",
           "occ=%s status=%s" % (occ, res.get("status")))
 
-    # ---------------------------------------------------------- 12. Pillow-missing branch of qa.png_report
+    # ---------------------------------------------------------- 12. R8: chart choice / stats / lint / glyph / verify
+    choose = HERE / "scripts" / "choose_chart.py"
+    choice_dir = tmp / "choice"
+    rc_ch = run([choose, "--input", data / "group.csv", "--out", choice_dir,
+                 "--goal", "compare group means", "--unit", "mg"])
+    cp = choice_dir / "plan.json"
+    cplan = json.loads(cp.read_text(encoding="utf-8")) if cp.is_file() else {}
+    cc = cplan.get("chart_choice") or {}
+    cands = [c.get("kind") for c in cc.get("candidates", [])]
+    check("choice: choose_chart writes plan.json with 2-3 candidates, rejected kinds with reasons, encoding and anti-patterns",
+          rc_ch["rc"] == 0 and cplan.get("kind") == "group" and 2 <= len(cands) <= 3
+          and cands[0] == "group" and cc.get("chosen") == "group"
+          and all(c.get("reason") for c in cc.get("candidates", []))
+          and len(cc.get("rejected", [])) >= 2
+          and all(r.get("kind") and r.get("reason") for r in cc.get("rejected", []))
+          and isinstance(cc.get("encoding"), dict) and cc["encoding"].get("x") == "group"
+          and len(cc.get("anti_patterns", [])) >= 6,
+          "rc=%s chart_choice=%s" % (rc_ch["rc"], str(cc)[:300]))
+
+    out_choice = tmp / "out_choice"
+    r = make(data / "group.csv", cp, out_choice)
+    res = r["result"]
+    q = json.loads((out_choice / res.get("qa", "export.json")).read_text(encoding="utf-8")) \
+        if res.get("qa") else {}
+    stats_p = out_choice / "stats.json"
+    stats = json.loads(stats_p.read_text(encoding="utf-8")) if stats_p.is_file() else {}
+    check("choice: make_figure echoes chart_choice into result.json and qa.json with anti-patterns re-evaluated from the run",
+          r["rc"] == 0 and res.get("audit_ok") is True
+          and (res.get("chart_choice") or {}).get("source") == "choose_chart"
+          and (res.get("chart_choice") or {}).get("ok") is True
+          and (res.get("chart_choice") or {}).get("candidates") == cc.get("candidates")
+          and (res.get("chart_choice") or {}).get("rejected") == cc.get("rejected")
+          and q.get("chart_choice") == res.get("chart_choice"),
+          "rc=%s status=%s choice=%s" % (r["rc"], res.get("status"),
+                                         str(res.get("chart_choice"))[:260]))
+    check("stats: stats.json is the single source of drawn statistics (stats/v1, groups equal result groups, pointer in result/qa)",
+          res.get("stats_file") == "stats.json" and stats.get("schema") == "stats/v1"
+          and stats.get("kind") == "group" and stats.get("case_id") == res.get("case_id")
+          and stats.get("groups") == res.get("groups") and q.get("stats_file") == "stats.json",
+          "stats=%s" % str(stats)[:260])
+
+    many = tmp / "many_groups.csv"
+    many.write_text("group,value\n" + "".join("G%d,%d\nG%d,%d\n" % (i, i, i, i + 1)
+                                               for i in range(1, 9)), encoding="utf-8")
+    rc_many = run([choose, "--input", many, "--out", tmp / "choice_many",
+                   "--goal", "compare group means"])
+    mp = tmp / "choice_many" / "plan.json"
+    mplan = json.loads(mp.read_text(encoding="utf-8")) if mp.is_file() else {}
+    aps = {a["id"]: a["triggered"] for a in (mplan.get("chart_choice") or {}).get("anti_patterns", [])}
+    check("choice: anti-pattern checks trigger too_many_categories (>7 groups) and missing_unit, keep pie/dual_axis untriggered",
+          rc_many["rc"] == 0 and aps.get("too_many_categories") is True
+          and aps.get("missing_unit") is True
+          and aps.get("pie_more_than_5_categories") is False
+          and aps.get("dual_y_axis") is False and aps.get("truncated_axis") is False,
+          "rc=%s triggered=%s" % (rc_many["rc"], [k for k, v in aps.items() if v]))
+
+    out_many = tmp / "out_many"
+    r = make(many, mp, out_many)
+    res_many = r["result"]
+    trig = [a["id"] for a in (res_many.get("chart_choice") or {}).get("anti_patterns", [])
+            if a.get("triggered")]
+    check("choice: anti-pattern warnings downgrade the run to partial but do not block the figure or audit",
+          r["rc"] == 0 and res_many.get("status") == "partial"
+          and res_many.get("audit_ok") is True and (out_many / "figure.png").is_file()
+          and "too_many_categories" in trig and "missing_unit" in trig
+          and any("chart choice anti-pattern" in x
+                  for x in res_many.get("limitations", [])),
+          "rc=%s status=%s triggered=%s lim=%s" % (r["rc"], res_many.get("status"), trig,
+                                                   res_many.get("limitations")))
+
+    tamper = tmp / "out_choice_stats_tamper"
+    shutil.copytree(out_choice, tamper)
+    st_bad = json.loads((tamper / "stats.json").read_text(encoding="utf-8"))
+    st_bad["groups"][0]["mean"] = float(st_bad["groups"][0]["mean"]) + 1.0
+    (tamper / "stats.json").write_text(json.dumps(st_bad, ensure_ascii=False), encoding="utf-8")
+    ra = run([AUDIT, "--input", data / "group.csv", "--out", tamper])
+    rep = json.loads(ra["out"]) if ra["out"].strip().startswith("{") else {}
+    check("stats: audit.py recomputes stats.json from the raw input and flags a tampered group mean",
+          ra["rc"] == 1 and rep.get("ok") is False
+          and any("stats.json" in x for x in rep.get("issues", [])),
+          "rc=%s issues=%s" % (ra["rc"], rep.get("issues")))
+
+    long_title = ("A deliberately very long figure title that cannot fit inside a 90 mm "
+                  "canvas because it keeps going and going and going")
+    out_lt = tmp / "out_long_title"
+    r = make(data / "group.csv",
+             {"kind": "group", "group": "group", "value": "value", "unit": "mg",
+              "title": long_title, "width_mm": 90, "height_mm": 60, "dpi": 300}, out_lt)
+    res_lt = r["result"]
+    q_lt = json.loads((out_lt / res_lt.get("qa", "export.json")).read_text(encoding="utf-8")) \
+        if res_lt.get("qa") else {}
+    lint = q_lt.get("layout_lint") or {}
+    codes = [i.get("code") for i in lint.get("issues", [])]
+    check("lint: rendered text boxes are measured; an overflowing title is reported in qa with its bbox but the figure is kept",
+          r["rc"] == 0 and res_lt.get("status") == "partial" and res_lt.get("audit_ok") is True
+          and (out_lt / "figure.png").is_file() and lint.get("ok") is False
+          and "text_out_of_canvas" in codes
+          and all("bbox" in i for i in lint.get("issues", []))
+          and any("layout lint" in x for x in res_lt.get("limitations", [])),
+          "rc=%s status=%s lint=%s" % (r["rc"], res_lt.get("status"), str(lint)[:260]))
+
+    (data / "glyph.csv").write_text(
+        "id,group,value\n1,A\ue000,2\n2,A\ue000,4\n3,B,6\n4,B,8\n", encoding="utf-8")
+    out_gl = tmp / "out_glyph"
+    r = make(data / "glyph.csv",
+             {"kind": "group", "group": "group", "value": "value", "unit": "mg",
+              "width_mm": 90, "height_mm": 60, "dpi": 300}, out_gl)
+    res_gl = r["result"]
+    q_gl = json.loads((out_gl / res_gl.get("qa", "export.json")).read_text(encoding="utf-8")) \
+        if res_gl.get("qa") else {}
+    gc = q_gl.get("glyph_coverage") or {}
+    chain = q_gl.get("font_chain") or []
+    check("font: font.family is set as a fallback list and the fontTools cmap check reports a missing glyph by code point",
+          r["rc"] == 0 and res_gl.get("status") == "partial"
+          and res_gl.get("audit_ok") is True
+          and isinstance(chain, list) and len(chain) >= 1
+          and q_gl.get("font_used") == chain[0]
+          and gc.get("checked") is True and gc.get("ok") is False
+          and any(m.get("codepoint") == "U+E000" for m in gc.get("missing", []))
+          and any("missing glyph" in x for x in res_gl.get("limitations", [])),
+          "rc=%s chain=%s glyph=%s" % (r["rc"], chain, str(gc)[:260]))
+
+    vdir = tmp / "verify_base"
+    shutil.copytree(out_box, vdir)
+    vargs = ["--input", data / "box.csv", "--plan", tmp / "out_box.plan.json",
+             "--contract", tmp / "out_box.case.json", "--out", vdir]
+    rv = run([MAKE, *vargs, "--verify"])
+    vj = json.loads((vdir / "verify.json").read_text(encoding="utf-8")) \
+        if (vdir / "verify.json").is_file() else {}
+    res_box = json.loads((out_box / "result.json").read_text(encoding="utf-8"))
+    check("verify: replay from the same input/plan/contract reports every artifact hash identical (rc 0)",
+          rv["rc"] == 0 and vj.get("ok") is True and vj.get("difference_count") == 0
+          and vj.get("rerun_rc") == 0 and vj.get("checked_files", 0) >= 10,
+          "rc=%s verify=%s" % (rv["rc"], str(vj)[:260]))
+    names = vj.get("checked_names") or []
+    check("verify: the compared hash set includes the figure, qa.json and stats.json",
+          any(n.endswith(".png") for n in names) and res_box.get("qa") in names
+          and "stats.json" in names,
+          "names=%s" % names)
+    capv = vdir / "caption.md"
+    capv.write_text(capv.read_text(encoding="utf-8") + "\nmanual edit\n", encoding="utf-8")
+    rv2 = run([MAKE, *vargs, "--verify"])
+    vj2 = json.loads((vdir / "verify.json").read_text(encoding="utf-8")) \
+        if (vdir / "verify.json").is_file() else {}
+    res_v2 = json.loads((vdir / "result.json").read_text(encoding="utf-8"))
+    check("verify: a modified deliverable makes --verify exit 2 and rewrites result.json as failed/stage=verify",
+          rv2["rc"] == 2 and vj2.get("ok") is False
+          and any(d.get("file") == "caption.md" for d in vj2.get("differences", []))
+          and res_v2.get("status") == "failed" and res_v2.get("stage") == "verify"
+          and any("verify:" in x for x in res_v2.get("limitations", [])),
+          "rc=%s verify=%s result=%s" % (rv2["rc"], str(vj2)[:220],
+                                          (res_v2.get("status"), res_v2.get("stage"))))
+    rv3 = run([MAKE, "--input", data / "box.csv", "--plan", tmp / "out_box.plan.json",
+               "--out", tmp / "verify_empty", "--verify"])
+    rv3_res = {}
+    if (tmp / "verify_empty" / "result.json").is_file():
+        rv3_res = json.loads((tmp / "verify_empty" / "result.json").read_text(encoding="utf-8"))
+    check("verify: without an existing result.json it fails structurally (exit 2, status failed) instead of pretending success",
+          rv3["rc"] == 2 and rv3_res.get("status") == "failed"
+          and any("no existing result.json" in x for x in rv3_res.get("limitations", [])),
+          "rc=%s result=%s" % (rv3["rc"], str(rv3_res)[:200]))
+
+    blocker = tmp / "block_matplotlib.py"
+    blocker.write_text(
+        "import sys\n"
+        "class _Block:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name.split('.')[0] == 'matplotlib':\n"
+        "            raise ModuleNotFoundError(\"No module named 'matplotlib'\", name='matplotlib')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _Block())\n"
+        "import runpy\n"
+        "sys.argv = [%r] + sys.argv[1:]\n"
+        "runpy.run_path(%r, run_name='__main__')\n" % (str(MAKE), str(MAKE)),
+        encoding="utf-8")
+    r_blk = run([blocker, "--input", data / "group.csv", "--plan", good_plan,
+                 "--out", tmp / "f_no_matplotlib"])
+    blk_res = {}
+    if (tmp / "f_no_matplotlib" / "result.json").is_file():
+        blk_res = json.loads((tmp / "f_no_matplotlib" / "result.json").read_text(encoding="utf-8"))
+    check("degrade: without matplotlib make_figure exits 2 with a structured result.json + install hint and no figure",
+          r_blk["rc"] == 2 and blk_res.get("status") == "failed"
+          and any("matplotlib is required" in x for x in blk_res.get("limitations", []))
+          and "output_contract_check" in blk_res and blk_res.get("figure") is None
+          and files_of(tmp / "f_no_matplotlib") == ["result.json"]
+          and "Traceback" not in r_blk["err"],
+          "rc=%s result=%s files=%s" % (r_blk["rc"], str(blk_res)[:200],
+                                        files_of(tmp / "f_no_matplotlib")))
+
+    # ---------------------------------------------------------- 14. Pillow-missing branch of qa.png_report
     if has_pillow:
         probe = tmp / "probe_png_skip.py"
         probe.write_text(

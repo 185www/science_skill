@@ -207,6 +207,98 @@ def covers(path, index, text):
     return need <= cmap
 
 
+def _required_codepoints(text):
+    seen, out = set(), []
+    for ch in text or "":
+        if ch.isspace():
+            continue
+        cp = ord(ch)
+        if cp not in seen:
+            seen.add(cp)
+            out.append(cp)
+    return out
+
+
+def _pillow_missing(path, index, text):
+    """Missing characters via Pillow's missing-glyph mask comparison, or None."""
+    try:
+        from PIL import ImageFont
+        face = ImageFont.truetype(path, 24, index=index)
+    except Exception:
+        return None
+
+    def pattern(ch):
+        m = face.getmask(ch, mode="L")
+        return m.size, bytes(m)
+
+    try:
+        missing = {pattern("\uffff"), pattern("\U0010ffff")}
+        out = []
+        for ch in text or "":
+            if ch.isspace():
+                continue
+            shape = pattern(ch)
+            if (shape in missing or not any(shape[1])) and ch not in out:
+                out.append(ch)
+        return out
+    except Exception:
+        return None
+
+
+def coverage(path, index, text):
+    """Structured glyph coverage for ``text`` in one face.
+
+    Uses fontTools' cmap when it is available.  When fontTools is missing or cannot
+    read the face, the codepoints are checked with Pillow's missing-glyph mask
+    probe and ``method`` says so (never claim a cmap check that did not happen).
+    ``required``/``missing`` are lists of ``U+XXXX`` strings in first-seen order.
+    """
+    cps = _required_codepoints(text)
+    info = {
+        "required": ["U+%04X" % cp for cp in cps],
+        "font": os.path.basename(path or ""),
+        "font_index": index,
+        "missing": [],
+        "method": "not_applicable",
+        "fonttools": None,
+        "note": None,
+    }
+    if not cps:
+        return info
+    try:
+        from fontTools.ttLib import TTFont
+    except ImportError:
+        info["fonttools"] = False
+        info["method"] = "pillow_probe"
+        info["note"] = ("fontTools unavailable: coverage inferred by Pillow "
+                        "missing-glyph mask comparison")
+        missing = _pillow_missing(path, index, text)
+        if missing is None:
+            info["method"] = "unavailable"
+            info["note"] = "fontTools unavailable and Pillow could not inspect the face"
+        else:
+            info["missing"] = ["U+%04X" % ord(ch) for ch in missing]
+        return info
+    try:
+        with TTFont(path, fontNumber=index, lazy=True) as face:
+            cmap = frozenset(face.getBestCmap() or {})
+    except Exception as exc:
+        info["fonttools"] = True
+        info["method"] = "pillow_probe"
+        info["note"] = ("fontTools could not read the face (%s): coverage inferred "
+                        "by Pillow missing-glyph mask comparison" % type(exc).__name__)
+        missing = _pillow_missing(path, index, text)
+        if missing is None:
+            info["method"] = "unavailable"
+        else:
+            info["missing"] = ["U+%04X" % ord(ch) for ch in missing]
+        return info
+    info["fonttools"] = True
+    info["method"] = "cmap"
+    info["missing"] = ["U+%04X" % cp for cp in cps if cp not in cmap]
+    return info
+
+
 def load(path, size, index=0):
     """Open a face at ``size`` pixels with an explicit collection index."""
     from PIL import ImageFont

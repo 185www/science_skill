@@ -11,9 +11,9 @@ import re
 import sqlite3
 from pathlib import Path
 
-from d2_common import (VERSION, SkillFailure, copy_self, find_input, load_case,
-                       open_sqlite_ro, parse_contract, quote_ident, sha256_file,
-                       where_clauses,
+from d2_common import (VERSION, SkillFailure, apply_verify, copy_self, display_path,
+                       find_input, load_case, open_sqlite_ro, parse_contract, quote_ident,
+                       sha256_file, where_clauses,
                        unit_phrase, write_failed_result, write_json, write_text, ensure_parent)
 
 DEFAULT_CONTRACT = {"analysis": "extraction.json", "data": "data.csv",
@@ -53,9 +53,9 @@ def connect_readonly(db_path):
     """Open a SQLite file read-only (mode=ro + PRAGMA query_only=ON)."""
     p = Path(db_path)
     if not p.is_file():
-        raise SkillFailure("input file not found: %s" % db_path)
+        raise SkillFailure("input file not found: %s" % display_path(db_path))
     if p.suffix.lower() not in (".db", ".sqlite", ".sqlite3"):
-        raise SkillFailure("not a SQLite file: %s" % db_path)
+        raise SkillFailure("not a SQLite file: %s" % display_path(db_path))
     return open_sqlite_ro(p)
 
 def introspect_schema(conn):
@@ -201,6 +201,9 @@ def main(argv=None):
     ap.add_argument("--max-rows", type=int, default=100000)
     ap.add_argument("--sql", help="single SELECT/WITH statement")
     ap.add_argument("--sql-params", help="JSON object of named scalar parameters")
+    ap.add_argument("--verify", action="store_true",
+                    help="replay the same command into a fresh temp dir and compare every "
+                         "artifact by SHA-256; mismatch rewrites result.json as failed")
     ap.add_argument("--task")
     ap.add_argument("--expected-unit")
     args = ap.parse_args(argv)
@@ -220,7 +223,7 @@ def main(argv=None):
         conn = connect_readonly(db_path)
         schema = introspect_schema(conn)
         if not schema:
-            raise SkillFailure("SQLite database has no tables or views: %s" % args.input)
+            raise SkillFailure("SQLite database has no tables or views: %s" % display_path(args.input))
         if args.sql:
             executed_sql = validate_select_sql(args.sql)
             params = {}
@@ -298,12 +301,16 @@ def main(argv=None):
             case_id, status, meta, stats, executed_sql, warnings, limitations,
             json_dumps(selection), unchanged))
         copy_self(out_dir / paths["script"], __file__)
-        write_json(out_dir / "result.json", {
+        result = {
             "case_id": case_id, "status": status, "script_version": VERSION,
             "analysis": paths["analysis"], "data": paths["data"],
             "report": paths["report"], "script": paths["script"],
             "warnings": warnings, "limitations": limitations,
-            "inputs": {"file": meta.get("file"), "sha256": sha_before}})
+            "inputs": {"file": meta.get("file"), "sha256": sha_before}}
+        write_json(out_dir / "result.json", result)
+        if args.verify:
+            _, ok = apply_verify(out_dir, result, __file__, sys.argv[1:])
+            return 0 if ok else 2
         return 0
     except SkillFailure as exc:
         if conn is not None:

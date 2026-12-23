@@ -29,6 +29,7 @@ import hashlib
 import json
 import math
 import shutil
+import tempfile
 import traceback
 from pathlib import Path
 
@@ -38,6 +39,7 @@ if str(HERE) not in sys.path:
 
 from figlib import data as D   # noqa: E402
 from figlib import kit as K    # noqa: E402
+from figlib import choice as CH  # noqa: E402
 from figlib import qa as Q     # noqa: E402
 from figlib import stats as S  # noqa: E402
 from figlib.stats import fmt_sig  # noqa: E402
@@ -526,13 +528,47 @@ def write_cleaned(path, plan, kept, rows, header, prov, axis_unit, scale, unit_c
             w.writerow(row_out)
 
 
+def _stats_payload(result):
+    """stats.json: the single source of every statistic drawn in the figure."""
+    st = result.get("settings") or {}
+    kind = st.get("kind")
+    out = {"schema": "stats/v1", "case_id": result.get("case_id"), "kind": kind,
+           "source": {"input_sha256": (result.get("input") or {}).get("sha256"),
+                      "input_file": (result.get("input") or {}).get("file")}}
+    if kind in ("group", "box"):
+        out["groups"] = result.get("groups", [])
+    elif kind == "hist":
+        out["histogram"] = result.get("histogram", {})
+    elif kind == "heatmap":
+        out["variables"] = result.get("variables", [])
+        out["correlations"] = result.get("correlations", [])
+    elif kind in ("scatter", "line"):
+        out["n_points"] = result.get("pairs_checked")
+        out["points_by_panel"] = result.get("points_by_panel", [])
+        out["points_by_series"] = result.get("points_by_series", [])
+    return out
+
+
 def finish(out, result, checks, contract, plan, input_path, prov, header, o,
            partial_flags, audit_name):
-    """Shared tail: independent audit, contract fill/check, final writes."""
+    """Shared tail: chart-choice audit, stats.json, independent audit, contract."""
     for problem in checks.get("problems") or []:
         result["limitations"] = list(result.get("limitations") or []) + ["QA: " + problem]
+    # chart choice: candidates/encoding from the plan, anti-patterns from the run
+    choice = CH.build_chart_choice(plan, result)
+    result["chart_choice"] = choice
+    triggered = [a for a in choice["anti_patterns"] if a.get("triggered")]
+    if triggered:
+        partial_flags = list(partial_flags) + [True]
+        result["limitations"] = list(result.get("limitations") or []) + [
+            "chart choice anti-pattern: %s" % a["id"] for a in triggered]
+    # stats.json is written before the audit so it can be recomputed from input
+    result["stats_file"] = "stats.json"
+    write_json(out / "stats.json", _stats_payload(result))
     write_json(out / "result.json", result)
     payload = dict(checks)
+    payload["chart_choice"] = choice
+    payload["stats_file"] = "stats.json"
     payload["input"] = {"file": Path(input_path).name, "sha256": sha256(input_path),
                         "rows": prov["rows"], "format": prov["format"], "header": header}
     write_json(o["qa"], payload)
@@ -566,7 +602,8 @@ def finish(out, result, checks, contract, plan, input_path, prov, header, o,
         result["limitations"] = list(result["limitations"] or []) + [reason]
     write_json(out / "result.json", result)
     checks.update(status=result["status"], limitations=result["limitations"])
-    write_json(o["qa"], {**checks, "input": payload["input"]})
+    write_json(o["qa"], {**checks, "chart_choice": choice, "stats_file": "stats.json",
+                          "input": payload["input"]})
     emit({"status": result["status"], "out": str(out),
           "limitations": result["limitations"]})
     return EXIT_OK if result["status"] in ("ok", "partial") else EXIT_FAILED
@@ -1080,6 +1117,15 @@ def _run_group(out, plan, items, kept, rows, header, prov, audit, limitations,
                            {"axes_rect": manifest["axes_rect"], "x_lim": manifest["x_lim"],
                             "centers": {s["group"]: ix + 1 for ix, s in enumerate(summary)}})
     font = manifest["font"]
+    glyph = manifest.get("glyph_coverage") or {}
+    layout = manifest.get("layout_lint") or {}
+    if glyph.get("missing"):
+        limitations.append("missing glyphs in labels: %s"
+                           % ", ".join("%s (%s)" % (m["char"], m["codepoint"])
+                                       for m in glyph["missing"][:8]))
+    if layout and not layout.get("ok", True):
+        from figlib.lint import summarize_issues
+        limitations.append("layout lint: " + summarize_issues(layout))
     cjk_needed = any(ord(ch) > 0x2E7F for ch in " ".join(
         [x_label, y_label, plan.get("title") or ""] + [s["group"] for s in summary]))
     if font is None and cjk_needed:
@@ -1121,6 +1167,9 @@ def _run_group(out, plan, items, kept, rows, header, prov, audit, limitations,
         "grayscale_encoding": manifest["face_luminance"],
         "visible_marker_shapes": [g["marker"] for g in manifest["face_luminance"]],
         "font_used": font,
+        "font_chain": manifest.get("font_chain"),
+        "glyph_coverage": glyph,
+        "layout_lint": layout,
         "definitions": {"error": error_def, "sd_ddof": 1, "sem": "sd/sqrt(n)",
                         "duplicate": "whole-row identical after whitespace/number "
                                      "normalisation; first kept",
@@ -1165,8 +1214,89 @@ def _run_group(out, plan, items, kept, rows, header, prov, audit, limitations,
     }
     return finish(out, result, checks, contract, plan, input_path, prov, header, o,
                   [pdf.get("skipped"), rb.get("skipped"), png.get("skipped"),
-                   plan.get("include_significance")],
+                   plan.get("include_significance"), bool(glyph.get("missing")),
+                   not layout.get("ok", True)],
                   audit_name)
+
+
+def _hash_tree(root, exclude=()):
+    root = Path(root)
+    out = {}
+    if not root.exists():
+        return out
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root).as_posix()
+        if rel in exclude or "__pycache__" in p.parts:
+            continue
+        out[rel] = sha256(p)
+    return out
+
+
+def _result_core(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if isinstance(data, dict):
+        data = {k: v for k, v in data.items() if k not in ("verify", "stage")}
+    return data
+
+
+def verify_run(input_path, out_dir, plan_path, case_id, contract_path):
+    """--verify: re-render in a temp dir and compare every delivered file hash.
+
+    Figure bytes, qa.json, marks/cleaned/caption, audit.json and the contract
+    fields must all reproduce; result.json is compared ignoring the verify
+    block itself.  Any difference rewrites result.json as status=failed,
+    stage=verify (the old success can never survive a failed replay).
+    """
+    out = Path(out_dir)
+    if not (out / "result.json").is_file():
+        out.mkdir(parents=True, exist_ok=True)
+        cid, contract = resolve_failure_context(case_id, contract_path, plan_path, input_path)
+        v = {"ok": False, "stage": "verify", "differences": [],
+             "note": "no existing result.json in --out; run once without --verify first"}
+        fail_record(out, cid, ["verify: no existing result.json in --out; run once without "
+                               "--verify first"],
+                    {"stage": "verify", "verify": v,
+                     "output_contract_check": failure_contract_check(contract, out)})
+        say("FAILED: verify: no existing result.json in --out", sys.stderr)
+        return 2
+    tmp = Path(tempfile.mkdtemp(prefix="fig_verify_"))
+    try:
+        rc = run(input_path, tmp, plan_path, case_id, contract_path, dry_run=False)
+        ref = _hash_tree(out, exclude=("verify.json", "result.json"))
+        new = _hash_tree(tmp, exclude=("result.json",))
+        diffs = []
+        for key in sorted(set(ref) | set(new)):
+            if ref.get(key) != new.get(key):
+                diffs.append({"file": key, "reference": ref.get(key), "rerun": new.get(key)})
+        if _result_core(out / "result.json") != _result_core(tmp / "result.json"):
+            diffs.append({"file": "result.json", "reason": "content differs after replay"})
+        ok = (rc == 0) and not diffs
+        res = json.loads((out / "result.json").read_text(encoding="utf-8"))
+        v = {"ok": ok, "stage": "verify", "checked_files": len(ref),
+             "checked_names": sorted(ref),
+             "differences": diffs[:20], "difference_count": len(diffs), "rerun_rc": rc,
+             "method": "same --input/--plan/--contract re-rendered into a temp dir; "
+                       "SHA-256 compared for every file except verify.json and "
+                       "result.json (the latter compared without the verify block)"}
+        write_json(out / "verify.json", v)
+        res["verify"] = v
+        if not ok:
+            res["status"] = "failed"
+            res["stage"] = "verify"
+            res["limitations"] = list(res.get("limitations") or []) + [
+                "verify: re-render differs from the delivered files: "
+                + ", ".join(d.get("file", "?") for d in diffs[:5])]
+        write_json(out / "result.json", res)
+        emit({"verify": ok, "checked_files": len(ref), "difference_count": len(diffs),
+              "differences": [d.get("file") for d in diffs[:5]], "status": res.get("status")})
+        return 0 if (ok and res.get("status") in ("ok", "partial")) else 2
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main(argv=None):
@@ -1179,9 +1309,15 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true",
                     help="validate the plan only: load, clean, statistics and contract "
                          "field names; no figure is rendered")
+    ap.add_argument("--verify", action="store_true",
+                    help="re-render from the same input/plan/contract into a temp dir and "
+                         "compare every file's SHA-256 with the existing --out; on any "
+                         "difference result.json becomes status=failed, stage=verify")
     a = ap.parse_args(argv)
     out = Path(a.out)
     try:
+        if a.verify:
+            return verify_run(a.input, a.out, a.plan, a.case_id, a.contract)
         return run(a.input, a.out, a.plan, a.case_id, a.contract, dry_run=a.dry_run)
     except Exception as exc:  # keep a structured failure record
         out.mkdir(parents=True, exist_ok=True)

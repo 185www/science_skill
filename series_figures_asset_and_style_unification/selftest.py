@@ -87,7 +87,7 @@ F1 = """<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" viewBox
   <defs><marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0 0 L6 3 L0 6 z" fill="#000000"/></marker></defs>
   <text id="note1" x="40" y="170"><tspan>μ-reactor</tspan><tspan>chamber</tspan></text>
   <text id="note2" x="180" y="170" font-family="Arial">μ-reactor chamber</text>
-  <text id="note3" x="300" y="170"><tspan>μ-reactor</tspan><tspan>chamber A</tspan></text>
+  <text id="note3" x="200" y="190"><tspan>μ-reactor</tspan><tspan>chamber A</tspan></text>
 </svg>
 """
 F2 = """<svg xmlns="http://www.w3.org/2000/svg" width="200" height="400" viewBox="0 0 200 400">
@@ -152,6 +152,34 @@ def png_bytes(w=8, h=8, rgb=(40, 120, 200)):
 
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def png_gradient(w=32, h=32):
+    """Non-blank PNG (row-varying luminance) so preview's pixel check accepts it."""
+    raw = b""
+    for y in range(h):
+        raw += b"\x00" + bytes((y * 7 % 256, (y * 3 + 80) % 256, 160)) * w
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def fake_rsvg_env(tmp, png_source):
+    """Simulated rsvg-convert on POSIX: copies a pre-made non-blank PNG to the
+    -o target, so the PNG-from-SVG-master hash chain can be exercised on a host
+    that has no real renderer. Returns env overrides or None when unsupported."""
+    if os.name != "posix" or " " in sys.executable:
+        return None
+    bindir = os.path.join(tmp, "fake_bin")
+    os.makedirs(bindir, exist_ok=True)
+    exe = os.path.join(bindir, "rsvg-convert")
+    with open(exe, "w", encoding="utf-8") as fh:
+        fh.write("#!%s\nimport os, shutil, sys\nshutil.copyfile(os.environ['FAKE_RSVG_PNG'], sys.argv[2])\n" % sys.executable)
+    os.chmod(exe, 0o755)
+    return {"PATH": bindir + os.pathsep + os.environ.get("PATH", ""), "FAKE_RSVG_PNG": png_source}
 
 
 def write(path, text):
@@ -299,7 +327,7 @@ def scenario_a(base):
     check(not has_machine_path(se, base), "A stderr has no machine absolute path", se[-200:])
     check(read_bytes(os.path.join(out, "style_mapping.json")) == read_bytes(os.path.join(out, "out", "reuse_config.json")), "A root style_mapping.json == contract mapping copy")
     expected_files = ["assets/catalyst.svg", "assets/probe.svg", "assets/product.png", "assets/reactor.svg", "out/f1.svg", "out/f2.svg",
-                      "out/reuse_config.json", "result.json", "style_mapping.json"]
+                      "out/reuse_config.json", "result.json", "style_check.json", "style_mapping.json"]
     check(files_of(out) == expected_files, "A exact output file set", str(files_of(out)))
     for name, src in (("probe.svg", PROBE), ("catalyst.svg", CATALYST), ("reactor.svg", REACTOR)):
         check(read_bytes(os.path.join(out, "assets", name)) == src.encode("utf-8"), "A asset copy identical: " + name)
@@ -387,6 +415,24 @@ def scenario_a(base):
     check(mapping["font_stacks"] == [["Arial", "Noto Sans CJK SC", "sans-serif"]], "A mapping records font stack chain", str(mapping["font_stacks"]))
     check(mapping["style_sections"]["panel"]["props"]["stroke-width"] == 2 and mapping["style_sections"]["edge"]["selectors"] == [".edge", "edge"], "A mapping records style sections", str(mapping["style_sections"]))
 
+    # style_check.json (unified style lint) + single-source master hashes
+    sc = load(os.path.join(out, "style_check.json"))
+    check(sc["schema"] == "series-style-check/1" and sc["figures_checked"] == ["f1", "f2"], "A style_check lists checked figures", str(sc.get("figures_checked")))
+    check(sc["summary"]["ok"] is True and all(sc["summary"]["checks"].values()), "A style_check all lints pass on main path", json.dumps(sc["summary"], ensure_ascii=False))
+    check(sc["palette"]["declared"] == ["#0f172a", "#475569", "#cbd5e1", "#f8fafc"] and sc["palette"]["out_of_palette"] == [], "A style_check palette whitelist + no out-of-palette", str(sc["palette"]))
+    check(sc["font_family"]["whitelist"] == ["Arial, Noto Sans CJK SC, sans-serif"] and sc["font_size"]["whitelist"] == ["13"], "A style_check font family/size whitelists", "%s %s" % (sc["font_family"], sc["font_size"]))
+    check(sc["label_collisions"] == [] and sc["label_overflow"] == [], "A style_check no label collisions or overflow")
+    check(len(sc["icon_sources"]["icons"]) == 5 and sc["icon_sources"]["violations"] == [], "A style_check traces all 5 icons to asset roles", str(sc["icon_sources"]["icons"])[:200])
+    check(all(c["match"] for c in sc["icon_sources"]["asset_copies"]) and len(sc["icon_sources"]["asset_copies"]) == 4, "A style_check asset copies match sources byte-for-byte")
+    check(res.get("style_check", {}).get("path") == "style_check.json" and res["style_check"]["outputs"] == ["style_check.json"], "A result.json embeds style_check summary")
+    check("reuse_check" not in res, "A reuse_check only present for --reuse runs")
+    art = {a["path"]: a for a in res.get("artifacts", [])}
+    check(res.get("artifacts_consistent") is True and art.get("out/f1.svg", {}).get("kind") == "svg_master" and art.get("out/f2.svg", {}).get("kind") == "svg_master", "A artifacts record svg masters and hashes consistent")
+    check(art.get("out/f1.svg", {}).get("sha256") == hashlib.sha256(read_bytes(os.path.join(out, "out", "f1.svg"))).hexdigest(), "A artifact sha256 matches output master bytes")
+    figs_a = {f["key"]: f for f in res["figures"]}
+    check(all(figs_a[k].get("output_sha256") == hashlib.sha256(read_bytes(os.path.join(out, "out", k + ".svg"))).hexdigest() for k in ("f1", "f2")), "A figure records carry svg master sha256")
+    check(mapping["figures"]["f1"]["sha256"] == hashlib.sha256(F1.encode("utf-8")).hexdigest() and mapping["figures"]["f1"]["output_sha256"] == figs_a["f1"]["output_sha256"], "A mapping records input+master sha256 for reuse checks")
+
     # determinism: fresh rerun to another dir + rerun over the same dir
     out_b = os.path.join(root, "out_again")
     rc_b, _so, _se = run_cli(["--input", inp, "--output", out_b, "--verify"], base)
@@ -410,7 +456,7 @@ def scenario_reuse(base, out_a):
     check(res["status"] == "success" and res["problems"] == [], "B status success", str(res.get("problems")))
     check(res["icons_replaced"] == 2 and res["generation_mode"] == "offline_vector_reuse", "B 2 icons replaced in vector reuse mode", str(res.get("icons_replaced")))
     check(res.get("unified") == "unified/f3.svg" and res["missing_required_outputs"] == [], "B contract output delivered", str(res.get("missing_required_outputs")))
-    check(files_of(out) == ["assets/catalyst.svg", "result.json", "style_mapping.json", "unified/f3.svg"], "B exact output files", str(files_of(out)))
+    check(files_of(out) == ["assets/catalyst.svg", "result.json", "style_check.json", "style_mapping.json", "unified/f3.svg"], "B exact output files", str(files_of(out)))
     f3 = res["figures"][0]
     check(f3["stage_detection"] == "auto" and f3["labels"]["n1"]["match"] == "exact:assets" and f3["labels"]["n2"]["match"] == "exact:alias", "B auto detection + assets + alias rules reused", json.dumps(f3.get("labels"), ensure_ascii=False))
     check(all(all(v.values()) for v in res["verify"].values()), "B verify all invariants true", json.dumps(res["verify"], ensure_ascii=False)[:300])
@@ -429,6 +475,12 @@ def scenario_reuse(base, out_a):
     check((panel.get("fill"), panel.get("stroke"), panel.get("stroke-width")) == ("#f8fafc", "#cbd5e1", "2"), "B reused panel style applied", str(panel.attrib))
     m = load(os.path.join(out, "style_mapping.json"))
     check(m["assets"] == {"催化剂": "assets/catalyst.svg"} and m["figures"]["f3"]["sha256"] == hashlib.sha256(F3.encode("utf-8")).hexdigest(), "B new mapping records used asset + input sha256")
+    rc_reuse = res.get("reuse_check") or {}
+    check(rc_reuse.get("action") == "none" and rc_reuse.get("missing_keys") == [] and rc_reuse.get("mismatched") == [], "B reuse_check: complete mapping, new figure accepted without mismatch", json.dumps(rc_reuse, ensure_ascii=False)[:300])
+    check([c.get("key") for c in rc_reuse.get("figures_checked", [])] == ["f3"] and rc_reuse["figures_checked"][0].get("match") is None, "B reuse_check: new figure has no recorded hash (match null, not an error)")
+    sc_b = load(os.path.join(out, "style_check.json"))
+    check(sc_b["figures_checked"] == ["f3"] and sc_b["summary"]["ok"] is True, "B style_check re-run on reused figure passes", json.dumps(sc_b["summary"], ensure_ascii=False))
+    check(sc_b["palette"]["declared"] == ["#0f172a", "#475569", "#cbd5e1", "#f8fafc"] and sc_b["font_family"]["whitelist"] == ["Arial, Noto Sans CJK SC, sans-serif"], "B reused style rules are the lint whitelist")
 
 
 def scenario_style_only(base):
@@ -444,7 +496,7 @@ def scenario_style_only(base):
     check(rc == 0, "C exit 0", "rc=%s stderr=%s" % (rc, se[-200:]))
     res = load(os.path.join(out, "result.json"))
     check(res["status"] == "success" and res["generation_mode"] == "offline_style_unify" and res["icons_replaced"] == 0, "C style-only success without assets", "%s %s" % (res.get("status"), res.get("generation_mode")))
-    check(res.get("styled") == "styled.svg" and files_of(out) == ["result.json", "style_mapping.json", "styled.svg"], "C styled output delivered", str(files_of(out)))
+    check(res.get("styled") == "styled.svg" and files_of(out) == ["result.json", "style_check.json", "style_mapping.json", "styled.svg"], "C styled output delivered", str(files_of(out)))
     check(any("added default visible stroke #334155" in w for w in res["warnings"]), "C panel default stroke warning recorded", str(res["warnings"]))
     check(all(all(v.values()) for v in res["verify"].values()), "C verify all invariants true")
     root_svg = parse_svg(os.path.join(out, "styled.svg"))
@@ -540,6 +592,7 @@ def scenario_png(base):
         check(len(res["failed_png"]) == 2 and res["png_preview"] == [], "E host without backend: failed_png lists every figure", str(res["failed_png"]))
         check(all(e.get("reason") for e in res["failed_png"]) and not os.path.isfile(os.path.join(out, "out", "f1.png")), "E host without backend: honest reasons, no fake PNG")
         check(os.path.isfile(os.path.join(out, "out", "f1.svg")) and os.path.isfile(os.path.join(out, "out", "f2.svg")), "E SVGs still delivered when PNG fails")
+        check([e.get("png") for e in res["failed_png"]] == ["out/f1.png", "out/f2.png"], "E host without backend: failed_png targets each derived preview path", str(res["failed_png"]))
 
     # contract-specified PNG paths are honoured (auto attempt without --png): both host branches
     root_p = os.path.join(base, "e_png_contract")
@@ -596,6 +649,189 @@ def scenario_png(base):
         check(rendered.get("ok") is False and not os.path.isfile(blank_out), "E blank SVG render rejected and removed", str({k: v for k, v in rendered.items() if k != "attempts"}))
     except ImportError:
         note("Pillow not installed: blank-pixel rejection not unit-tested here (preview.py reports 'unchecked')")
+
+
+def scenario_contract(base):
+    print("[H] output_contract aliases, optional keys, unmapped required keys, style_check contract key")
+    root = os.path.join(base, "h_alias")
+    inp = os.path.join(root, "input")
+    dump(os.path.join(inp, "case.json"), {"case_id": "N-CONTRACT", "figures": ["f.svg"],
+                                          "deliverables": {"result_file": "result.json", "unified": "o.svg",
+                                                           "style_check": "reports/style_check.json",
+                                                           "notes": {"required": False}}})
+    dump(os.path.join(inp, "style.json"), {"text": {"fill": "#111111"}})
+    write(os.path.join(inp, "f.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60" viewBox="0 0 120 60"><text x="5" y="20">催化</text></svg>')
+    out = os.path.join(root, "out")
+    rc, _so, se = run_cli(["--input", inp, "--output", out, "--verify"], base)
+    res = load(os.path.join(out, "result.json"))
+    check(rc == 0 and res["status"] == "success" and res["problems"] == [], "H alias: 'deliverables' contract alias honoured", "rc=%s problems=%s" % (rc, res.get("problems")))
+    check(res.get("unified") == "o.svg" and res["missing_required_outputs"] == [], "H alias: contract key backfilled")
+    check(res.get("style_check") == "reports/style_check.json", "H style_check contract key backfilled as path", str(res.get("style_check")))
+    check(res.get("style_check_summary", {}).get("outputs") == ["style_check.json", "reports/style_check.json"], "H lint summary kept under style_check_summary when the key name is taken", str(res.get("style_check_summary", {}).get("outputs")))
+    check(os.path.isfile(os.path.join(out, "reports", "style_check.json")) and os.path.isfile(os.path.join(out, "style_check.json")), "H style lint written to contract path + root copy")
+    check("notes" not in res, "H optional contract key without path is not invented")
+
+    root = os.path.join(base, "h_required")
+    inp = os.path.join(root, "input")
+    dump(os.path.join(inp, "case.json"), {"case_id": "N-REQ", "outputs_contract": {
+        "result_file": "result.json", "figure_extra": {"type": "path", "required": True}}})
+    dump(os.path.join(inp, "style.json"), {"text": {"fill": "#111111"}})
+    write(os.path.join(inp, "f.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60" viewBox="0 0 120 60"><text x="5" y="20">催化</text></svg>')
+    out = os.path.join(root, "out")
+    rc, _so, se = run_cli(["--input", inp, "--output", out], base)
+    res = load(os.path.join(out, "result.json"))
+    check(rc == 2 and "figure_extra" in res.get("error", "") and "required" in res.get("error", ""), "H unmapped required contract key -> exit 2 naming the key", "rc=%s error=%s" % (rc, res.get("error")))
+    check(res["status"] == "failed" and files_of(out) == ["result.json"], "H unmapped required key is an atomic refusal")
+    check("Traceback" not in se and not has_machine_path(json.dumps(res, ensure_ascii=False), base), "H required-key failure has no traceback / machine path")
+
+    root = os.path.join(base, "h_spec_fallback")
+    inp = os.path.join(root, "input")
+    dump(os.path.join(inp, "case.json"), {"case_id": "N-SPECFALL", "output_contract": {"result_file": "result.json", "unified": "case/o.svg"}})
+    write(os.path.join(inp, "f.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60" viewBox="0 0 120 60"><text x="5" y="20">催化</text></svg>')
+    spec_path = os.path.join(root, "spec.json")
+    dump(spec_path, {"output_contract": {}, "style": {"text": {"fill": "#111111"}}})
+    out = os.path.join(root, "out")
+    rc, _so, se = run_cli(["--input", inp, "--output", out, "--spec", spec_path, "--verify"], base)
+    res = load(os.path.join(out, "result.json"))
+    check(rc == 0 and res.get("unified") == "case/o.svg", "H empty spec contract falls back to case contract", "rc=%s unified=%s" % (rc, res.get("unified")))
+
+
+def scenario_reuse_governance(base):
+    print("[I] --reuse governance: changed figure hash, missing keys, repair-or-redo, --repair-reuse")
+    root = os.path.join(base, "i_reuse")
+    inp = build_case_a(os.path.join(root, "a", "input"))
+    out_a = os.path.join(root, "a", "out")
+    rc, _so, se = run_cli(["--input", inp, "--output", out_a, "--verify"], base)
+    check(rc == 0 and os.path.isfile(os.path.join(out_a, "style_mapping.json")), "I base run produced confirmed mapping", "rc=%s" % rc)
+    good = load(os.path.join(out_a, "style_mapping.json"))
+
+    # same confirmed mapping re-used on the SAME unchanged inputs still succeeds
+    out_same = os.path.join(root, "same", "out")
+    rc, _so, se = run_cli(["--input", inp, "--output", out_same, "--reuse", os.path.join(out_a, "style_mapping.json"), "--verify"], base)
+    res_same = load(os.path.join(out_same, "result.json"))
+    check(rc == 0 and res_same["status"] == "success" and res_same["reuse_check"]["action"] == "none" and len(res_same["reuse_check"]["figures_checked"]) == 2, "I unchanged inputs reuse cleanly (hashes match)", "rc=%s %s" % (rc, res_same.get("reuse_check")))
+
+    # missing required key: exit 2 with reasons, repair-reuse repairs it
+    bad = dict(good); bad.pop("terms")
+    bad_path = os.path.join(root, "mapping_no_terms.json")
+    dump(bad_path, bad)
+    out_missing = os.path.join(root, "missing", "out")
+    rc, _so, se = run_cli(["--input", inp, "--output", out_missing, "--reuse", bad_path, "--verify"], base)
+    res = load(os.path.join(out_missing, "result.json"))
+    rc_meta = res.get("reuse_check") or {}
+    check(rc == 2 and rc_meta.get("action") == "repair" and rc_meta.get("missing_keys") == ["terms"], "I missing mapping key -> exit 2 action repair names the key", "rc=%s %s" % (rc, rc_meta.get("missing_keys")))
+    check(rc_meta.get("reasons") and "terms" in " ".join(rc_meta["reasons"]) and files_of(out_missing) == ["result.json"], "I missing-key refusal explains why and writes no figures", str(rc_meta.get("reasons")))
+    out_repaired = os.path.join(root, "repaired", "out")
+    rc, _so, se = run_cli(["--input", inp, "--output", out_repaired, "--reuse", bad_path, "--repair-reuse", "--verify"], base)
+    res = load(os.path.join(out_repaired, "result.json"))
+    check(rc == 0 and res["status"] == "success" and res["reuse_check"]["action"] == "repair" and res["reuse_check"]["repaired"] is True, "I --repair-reuse repairs missing keys and continues", "rc=%s %s" % (rc, res.get("reuse_check")))
+    check(any("reuse mapping repaired" in w for w in res["warnings"]), "I repair leaves a warning trail")
+    fixed = load(os.path.join(out_repaired, "style_mapping.json"))
+    check(sorted(fixed) == sorted(good) and fixed["terms"] == good["terms"], "I repaired mapping is complete again", str(sorted(fixed)))
+
+    # mapping lacking both style and style_sections cannot be repaired silently
+    nostyle = dict(good); nostyle.pop("style"); nostyle.pop("style_sections")
+    nostyle_path = os.path.join(root, "mapping_no_style.json")
+    dump(nostyle_path, nostyle)
+    for tag, extra in (("plain", []), ("repair", ["--repair-reuse"])):
+        out_ns = os.path.join(root, "nostyle_" + tag, "out")
+        rc, _so, se = run_cli(["--input", inp, "--output", out_ns, "--reuse", nostyle_path, "--verify"] + extra, base)
+        res = load(os.path.join(out_ns, "result.json"))
+        check(rc == 2 and res.get("reuse_check", {}).get("action") == "redo" and "unusable" in res.get("error", ""), "I mapping without style rules -> redo (" + tag + ")", "rc=%s error=%s" % (rc, res.get("error")))
+    out_ns = os.path.join(root, "nostyle_repair", "out")
+    check(files_of(out_ns) == ["result.json"], "I redo refusal writes no figures even with --repair-reuse")
+
+    # a confirmed figure record without an input sha256 cannot be trusted silently
+    legacy = load(os.path.join(out_a, "style_mapping.json"))
+    for key in ("f1", "f2"):
+        legacy["figures"][key].pop("sha256", None)
+    legacy_path = os.path.join(root, "mapping_legacy.json")
+    dump(legacy_path, legacy)
+    out_legacy = os.path.join(root, "legacy", "out")
+    rc, _so, se = run_cli(["--input", inp, "--output", out_legacy, "--reuse", legacy_path, "--verify"], base)
+    res = load(os.path.join(out_legacy, "result.json"))
+    rc_meta = res.get("reuse_check") or {}
+    check(rc == 2 and rc_meta.get("action") == "redo" and files_of(out_legacy) == ["result.json"], "I mapping record without input sha256 -> exit 2 redo", "rc=%s %s" % (rc, rc_meta.get("reasons")))
+    check(all(m.get("reason") == "confirmed figure record has no input sha256" for m in rc_meta.get("mismatched", [])) and len(rc_meta.get("mismatched", [])) == 2, "I missing recorded hash is explained per figure", json.dumps(rc_meta.get("mismatched"), ensure_ascii=False)[:260])
+
+    # changed figure input after the mapping was confirmed
+    f1_path = os.path.join(inp, "figures", "f1.svg")
+    original = read_bytes(f1_path).decode("utf-8")
+    write(f1_path, original.replace("</svg>", "<!-- changed after confirmation -->\n</svg>"))
+    new_sha = hashlib.sha256(read_bytes(f1_path)).hexdigest()
+    out_changed = os.path.join(root, "changed", "out")
+    rc, _so, se = run_cli(["--input", inp, "--output", out_changed, "--reuse", os.path.join(out_a, "style_mapping.json"), "--verify"], base)
+    res = load(os.path.join(out_changed, "result.json"))
+    rc_meta = res.get("reuse_check") or {}
+    check(rc == 2 and rc_meta.get("action") == "redo" and files_of(out_changed) == ["result.json"], "I changed figure hash -> exit 2 repair-or-redo, no figures written", "rc=%s action=%s" % (rc, rc_meta.get("action")))
+    mism = (rc_meta.get("mismatched") or [{}])[0]
+    check(mism.get("key") == "f1" and mism.get("recorded_sha256") == good["figures"]["f1"]["sha256"] and mism.get("current_sha256") == new_sha, "I mismatch records old and new input hashes", json.dumps(mism, ensure_ascii=False)[:260])
+    check("repair-or-redo" in res.get("error", "") and "--repair-reuse" in res.get("error", ""), "I error text says how to repair or redo", res.get("error", "")[:220])
+    out_repaired2 = os.path.join(root, "changed_repaired", "out")
+    rc, _so, se = run_cli(["--input", inp, "--output", out_repaired2, "--reuse", os.path.join(out_a, "style_mapping.json"), "--repair-reuse", "--verify"], base)
+    res = load(os.path.join(out_repaired2, "result.json"))
+    check(rc == 0 and res["status"] == "success" and res["reuse_check"]["action"] == "repair" and res["reuse_check"]["repaired"] is True, "I --repair-reuse accepts the changed figure after review", "rc=%s %s" % (rc, res.get("reuse_check")))
+    check(res["reuse_check"]["mismatched"] and res["reuse_check"]["mismatched"][0]["current_sha256"] == new_sha and any("reuse mapping repaired" in w for w in res["warnings"]), "I repair re-records the new hash and warns")
+    m2 = load(os.path.join(out_repaired2, "style_mapping.json"))
+    check(m2["figures"]["f1"]["sha256"] == new_sha and m2["figures"]["f1"]["output_sha256"] == hashlib.sha256(read_bytes(os.path.join(out_repaired2, "out", "f1.svg"))).hexdigest(), "I repaired mapping carries the new input + output hashes")
+    check(all(all(v.values()) for v in res["verify"].values()), "I repaired run still verifies structure", json.dumps(res["verify"], ensure_ascii=False)[:260])
+
+
+def scenario_style_lint(base):
+    print("[J] style_check lint: palette / font / collision / overflow findings never flip status")
+    root = os.path.join(base, "j_lint")
+    inp = os.path.join(root, "input")
+    dump(os.path.join(inp, "case.json"), {"case_id": "N-LINT", "output_contract": {"result_file": "result.json", "styled": "styled.svg"}})
+    dump(os.path.join(inp, "style.json"), {"text": {"font-family": "Arial", "font-size": 12, "fill": "#111111"},
+                                           "panel": {"fill": "#ffffff", "stroke": "#222222", "stroke-width": 1}})
+    spec_path = os.path.join(root, "spec.json")
+    dump(spec_path, {"style_sections": {"text": ".keep"}})
+    write(os.path.join(inp, "f.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 200 100">'
+                                        '<rect class="panel" x="0" y="0" width="200" height="100" fill="#ffffff" color="#ff0000"/>'
+                                        '<text class="keep" x="10" y="30" font-family="Arial">Alpha label one</text>'
+                                        '<text class="keep" x="20" y="32" font-family="Arial">Alpha label two</text>'
+                                        '<text class="free" x="150" y="90" font-family="Georgia">overflowing bottom text</text></svg>')
+    out = os.path.join(root, "out")
+    rc, _so, se = run_cli(["--input", inp, "--output", out, "--spec", spec_path, "--verify"], base)
+    res = load(os.path.join(out, "result.json"))
+    sc = load(os.path.join(out, "style_check.json"))
+    check(rc == 0 and res["status"] == "success" and res["problems"] == [], "J lint findings do not flip status (still exit 0 success)", "rc=%s problems=%s" % (rc, res.get("problems")))
+    check(all(all(v.values()) for v in res["verify"].values()), "J verify true with overlapping/partial selectors", json.dumps(res["verify"], ensure_ascii=False)[:260])
+    checks = sc["summary"]["checks"]; issues = sc["summary"]["issues"]
+    check(sc["summary"]["ok"] is False and checks["palette"] is False and issues["palette"] == 1, "J out-of-palette attribute detected", str(sc["palette"]))
+    check(checks["font_family"] is False and issues["font_family"] == 1 and checks["font_size"] is False and issues["font_size"] == 1, "J font family/size whitelist violations detected", "%s %s" % (sc["font_family"], sc["font_size"]))
+    check(checks["label_collisions"] is False and issues["label_collisions"] == 1 and checks["label_overflow"] is False and issues["label_overflow"] == 1, "J label collision + overflow detected", str(sc["label_collisions"]) + str(sc["label_overflow"]))
+    check(checks["icon_sources"] is True and sc["icon_sources"]["icons"] == [], "J icon-source check trivially clean in style-only mode")
+    check(any("style_check reported issue(s)" in w for w in res["warnings"]) and res["style_check"]["ok"] is False, "J result warns about lint findings and embeds the summary")
+
+
+def scenario_master_png(base):
+    print("[K] PNG preview derived from the SVG master (simulated rsvg-convert backend)")
+    root = os.path.join(base, "k_master_png")
+    inp = build_case_a(os.path.join(root, "input"))
+    fake_png = os.path.join(root, "render.png")
+    write_bytes(fake_png, png_gradient())
+    env_extra = fake_rsvg_env(os.path.join(root, "fake"), fake_png)
+    if env_extra is None:
+        note("simulated rsvg-convert backend skipped on this platform (needs POSIX + plain interpreter path)")
+        return
+    out = os.path.join(root, "out")
+    rc, _so, se = run_cli(["--input", inp, "--output", out, "--png", "--verify"], base, env_extra=env_extra)
+    res = load(os.path.join(out, "result.json"))
+    check(rc == 0 and res["status"] == "success" and res["problems"] == [], "K simulated backend: --png exit 0 success", "rc=%s problems=%s" % (rc, res.get("problems")))
+    previews = {p["figure"]: p for p in res.get("png_preview", [])}
+    check(set(previews) == {"f1", "f2"} and all(p.get("backend") == "rsvg-convert" for p in previews.values()), "K both previews rendered by the probed backend", str(res.get("png_preview"))[:240])
+    check(all(previews[k].get("source") == "out/%s.svg" % k and previews[k].get("derived_from") == "out/%s.svg" % k for k in ("f1", "f2")), "K PNG recorded as derived from its own SVG master")
+    figs = {f["key"]: f for f in res["figures"]}
+    check(all(previews[k]["source_sha256"] == figs[k]["output_sha256"] == hashlib.sha256(read_bytes(os.path.join(out, "out", k + ".svg"))).hexdigest() for k in ("f1", "f2")), "K preview source_sha256 equals SVG master sha256")
+    check(all(previews[k]["sha256"] == hashlib.sha256(read_bytes(os.path.join(out, "out", k + ".png"))).hexdigest() for k in ("f1", "f2")), "K preview sha256 equals the PNG bytes actually written")
+    check(all(figs[k].get("derived") and figs[k]["derived"][0]["source_sha256"] == figs[k]["output_sha256"] and figs[k]["derived"][0]["sha256"] == previews[k]["sha256"] for k in ("f1", "f2")), "K result figures record master->derived hash chain")
+    m = load(os.path.join(out, "style_mapping.json"))
+    check(all(m["figures"][k]["output_sha256"] == figs[k]["output_sha256"] and m["figures"][k]["derived"][0]["source_sha256"] == figs[k]["output_sha256"] for k in ("f1", "f2")), "K mapping records master->derived hash chain for future reuse")
+    check(all(res["verify"][k].get("master_hash_matches") is True and res["verify"][k].get("derived_png_matches_master") is True for k in ("f1", "f2")), "K verify checks master and derived-png hashes")
+    art = {a["path"]: a for a in res.get("artifacts", [])}
+    check(res.get("artifacts_consistent") is True and all(art.get("out/%s.png" % k, {}).get("kind") == "png_preview" and art["out/%s.png" % k].get("derived_from") == "out/%s.svg" % k for k in ("f1", "f2")), "K artifacts manifest ties each PNG to its master")
+    check(all(os.path.isfile(os.path.join(out, "out", "%s.png" % k)) for k in ("f1", "f2")), "K PNG files exist next to the SVGs")
 
 
 def _expect_failed(base, tag, inp, out, contract_extra=""):
@@ -769,6 +1005,10 @@ def main():
         scenario_style_only(base)
         scenario_spec(base)
         scenario_png(base)
+        scenario_contract(base)
+        scenario_reuse_governance(base)
+        scenario_style_lint(base)
+        scenario_master_png(base)
         scenario_failures(base)
         scenario_partial(base)
     finally:

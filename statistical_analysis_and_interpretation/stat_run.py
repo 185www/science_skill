@@ -11,7 +11,8 @@ from pathlib import Path
 SKILL_DIR = Path(__file__).resolve().parent
 TARGETS = {"paired": "analyze.py", "independent": "analyze.py", "anova": "welch_anova.py",
            "regression": "regression.py", "extract": "sqlite_extract.py"}
-ROUTING_CONTRACT = {"analysis": "analysis.json", "report": "report.md", "script": "stat_run.py"}
+ROUTING_CONTRACT = {"analysis": "analysis.json", "report": "report.md", "script": "stat_run.py",
+                    "plan": "analysis_plan.json", "assumptions": "assumptions.json"}
 
 def routing_failure(out_dir, case_path, message):
     """Write a legal failed result.json (contract keys null) and exit 2."""
@@ -103,6 +104,9 @@ def main(argv=None):
                     choices=("auto", "paired", "independent", "anova", "regression", "extract"))
     ap.add_argument("--task")
     ap.add_argument("--table", help="forwarded: SQLite table for non-extract designs")
+    ap.add_argument("--verify", action="store_true",
+                    help="forward --verify to the target module: replay the same command into "
+                         "a fresh temp dir and compare every artifact by SHA-256")
     args, remainder = ap.parse_known_args(argv)
     if remainder and remainder[0] == "--":
         remainder = remainder[1:]
@@ -158,6 +162,8 @@ def main(argv=None):
         cmd += ["--design", "paired"]
     elif design == "independent":
         cmd += ["--design", "independent"]
+    if args.verify:
+        cmd.append("--verify")
     cmd += remainder
     proc = subprocess.run(cmd)
     return proc.returncode

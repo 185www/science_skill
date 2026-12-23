@@ -21,6 +21,17 @@ SVG_NS = "http://www.w3.org/2000/svg"; XLINK_NS = "http://www.w3.org/1999/xlink"
 ET.register_namespace("", SVG_NS); ET.register_namespace("xlink", XLINK_NS); RESULT_NAME = "result.json"; MAPPING_NAME = "style_mapping.json"
 SHAPE_TAGS = ("circle", "ellipse", "rect", "polygon"); RASTER_EXT = (".png", ".jpg", ".jpeg"); TERM_HEADERS = (("raw", "canonical"), ("alias", "term"), ("source", "target")); XHREF = "{%s}href" % XLINK_NS
 DEFAULT_PANEL_STROKE = "#334155"; CJK_FALLBACK_FONT = "Noto Sans CJK SC"; CJK_RE = re.compile("[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+STYLE_CHECK_NAME = "style_check.json"
+CONTRACT_ALIASES = ("output_contract", "outputs_contract", "contract", "expected_outputs", "deliverables")
+CONTRACT_META_KEYS = {"status", "case_id", "mode", "limitations", "success_status", "result_status", "notes", "summary"}
+MAPPING_KEY_ALIASES = {"mapping_config", "style_mapping", "mapping", "reuse_config", "reuse_mapping", "style_config",
+                       "style_rules", "asset_map", "assets_map", "asset_mapping", "config", "mapping_file"}
+STYLE_CHECK_KEY_ALIASES = {"style_check", "style_checks", "style_lint", "style_report", "style_qa", "stylecheck",
+                           "style_check_report", "style_quality"}
+REUSE_REQUIRED_KEYS = ("style", "style_sections", "assets", "alias", "terms", "font_stacks")
+REUSE_OPTIONAL_KEYS = ("font_stacks", "figures")
+COLOR_ATTR_KEYS = ("fill", "stroke", "color", "stop-color", "background-color", "background", "text-color")
+COLOR_VALUE_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)")
 class InputError(Exception): pass
 class SemanticError(Exception): pass
 def q(name):
@@ -386,13 +397,19 @@ def _is_edge_path(el):
     if any(el.get(k) for k in ("marker-start", "marker-mid", "marker-end")): return True
     return any(c in ("edge", "connector", "arrow") for c in (el.get("class") or "").split())
 def apply_style(root, sections, stats):
+    """Apply sections in order; a later section may override an earlier one on
+    the same element. stats therefore report the FINAL number of elements per
+    section that still carry all of that section's props -- the exact same
+    count verify_figure recomputes from the serialized output, so overlapping
+    selectors (e.g. text then a caption override) can never fail verify."""
     pm = parent_map(root)
     for sec in sections:
-        stats[sec["name"]] = 0
         for el in style_candidates(root, sec, pm):
             for key, val in sec["props"].items(): el.set(key, str(val))
             set_inline_style(el, sec["props"])
-            stats[sec["name"]] += 1
+    for sec in sections:
+        stats[sec["name"]] = sum(1 for el in style_candidates(root, sec, pm)
+                                 if all(el.get(k) == str(v) for k, v in sec["props"].items()))
     return stats
 def load_terms_csv(path):
     try:
@@ -559,21 +576,43 @@ def normalize_assets_map(raw):
     return assets
 def contract_items(case, spec):
     """Flatten output_contract into (key, path, is_list_entry) tuples. Values may be a
-    path string, {"type": "path", "value": ...}, or a list of either; list entries keep
-    their contract key so result.json backfills the key with the real output path list."""
+    path string, {"type": "path", "value": ...} ({"path": ...} accepted as an alias),
+    or a list of either; list entries keep their contract key so result.json backfills
+    the key with the real output path list. A required key without a mappable path is
+    an input error naming the key -- never silently dropped."""
     for src in (spec if isinstance(spec, dict) else {}, case if isinstance(case, dict) else {}):
-        raw = src.get("output_contract") or src.get("contract")
+        raw = None
+        for alias in CONTRACT_ALIASES:
+            if src.get(alias) is not None: raw = src[alias]; break
         if raw is None: continue
         items = []
-        entries = raw.items() if isinstance(raw, dict) else \
-            [(None, v) for v in (raw if isinstance(raw, list) else [])]
+        if isinstance(raw, str): entries = [(None, raw)]
+        elif isinstance(raw, dict): entries = raw.items()
+        else: entries = [(None, v) for v in (raw if isinstance(raw, list) else [])]
         for key, val in entries:
+            if key is not None and str(key).strip().lower() in CONTRACT_META_KEYS: continue
             for item in (val if isinstance(val, list) else [val]):
-                path = item.get("value") if isinstance(item, dict) else item
+                required = True
+                if isinstance(item, dict):
+                    if item.get("required") is False or item.get("optional") is True: required = False
+                    path = item.get("value", item.get("path"))
+                else:
+                    path = item
                 if isinstance(path, str) and path.strip():
                     items.append((key, path.strip(), isinstance(val, list)))
-        return items
+                elif required:
+                    raise InputError("output_contract key %r is required but has no mapped path value "
+                                     "(give a path string or {\"type\": \"path\", \"value\": ...}, or mark \"required\": false)"
+                                     % (key if key is not None else "<list item>"))
+        if items: return items
     return []
+
+
+def contract_items_safe(case, spec):
+    try:
+        return contract_items(case, spec)
+    except InputError:
+        return []
 def result_rel_path(items):
     for _key, path, _lst in items:
         if os.path.basename(path) == RESULT_NAME: return os.path.normpath(path)
@@ -596,11 +635,29 @@ def build_context(args, in_dir, out_dir, case):
     if not isinstance(spec, dict): raise InputError("spec root must be a JSON object")
     sdir = svg_dir_of(in_dir)
     warnings = []
-    reuse_base, mapping = None, None
+    reuse_base, mapping, reuse_check = None, None, None
     if args.reuse:
         reuse_path = os.path.abspath(args.reuse); mapping = load_json(reuse_path)
         if not isinstance(mapping, dict): raise InputError("reuse mapping root must be a JSON object")
         reuse_base = os.path.dirname(reuse_path)
+        missing = []
+        for key in REUSE_REQUIRED_KEYS:
+            val = mapping.get(key)
+            if key == "style_sections":
+                if not isinstance(val, (dict, list)): missing.append(key)
+            elif key == "style":
+                if key not in mapping: missing.append(key)
+            elif key == "font_stacks":
+                if not isinstance(val, list): missing.append(key)
+            elif not isinstance(val, dict): missing.append(key)
+        reuse_check = {"source": os.path.basename(reuse_path), "required_keys": list(REUSE_REQUIRED_KEYS),
+                       "missing_keys": missing, "figures_checked": [], "mismatched": [],
+                       "action": "none", "repaired": False, "reasons": []}
+        if "style" in missing and "style_sections" in missing:
+            reuse_check["action"] = "redo"
+            reuse_check["reasons"].append("style_mapping lacks both style and style_sections; redo from the source style rules")
+            exc = InputError("reuse mapping %s is unusable: missing style and style_sections; re-run without --reuse (redo)" % os.path.basename(reuse_path))
+            exc.reuse_check = reuse_check; raise exc
     style_raw, sections = None, None
     if mapping is not None:
         style_raw = mapping.get("style")
@@ -681,12 +738,47 @@ def build_context(args, in_dir, out_dir, case):
             stem = os.path.splitext(os.path.basename(full))[0]; n = stems.get(stem, 0) + 1; stems[stem] = n
             figures.append({"key": stem if n == 1 else "%s-%d" % (stem, n), "input": full, "output": None, "png": None, "spec": dict(top_layout), "raster": full.lower().endswith(RASTER_EXT)})
     if not figures: raise InputError("no input figures found under the input tree")
+    if reuse_check is not None:
+        recorded_figs = mapping.get("figures") if isinstance(mapping.get("figures"), dict) else {}
+        for fig in figures:
+            if fig["raster"]: continue
+            cur = file_sha256(fig["input"]); rec = recorded_figs.get(fig["key"])
+            if not isinstance(rec, dict):
+                rec = next((r for r in recorded_figs.values() if isinstance(r, dict) and r.get("input") == os.path.basename(fig["input"])), None)
+            if rec is None:
+                reuse_check["figures_checked"].append({"key": fig["key"], "input": os.path.basename(fig["input"]), "recorded_sha256": None, "current_sha256": cur, "match": None})
+                continue
+            old = rec.get("sha256") or rec.get("input_sha256")
+            match = bool(old) and old == cur
+            reuse_check["figures_checked"].append({"key": fig["key"], "input": os.path.basename(fig["input"]), "recorded_sha256": old, "current_sha256": cur, "match": match})
+            if not match:
+                reuse_check["mismatched"].append({"key": fig["key"], "input": os.path.basename(fig["input"]), "recorded_sha256": old, "current_sha256": cur,
+                                                  "reason": "figure changed after the style mapping was confirmed" if old else "confirmed figure record has no input sha256"})
+        reasons = []
+        if reuse_check["missing_keys"]:
+            reasons.append("style_mapping is missing required key(s): %s" % ", ".join(reuse_check["missing_keys"]))
+        if reuse_check["mismatched"]:
+            reasons.append("confirmed figure input hash mismatch: %s" % ", ".join(
+                "%s (recorded %s, current %s)" % (m["key"], (m["recorded_sha256"] or "none")[:12], m["current_sha256"][:12]) for m in reuse_check["mismatched"]))
+        if reasons:
+            reuse_check["reasons"].extend(reasons)
+            if getattr(args, "repair_reuse", False):
+                reuse_check["action"] = "repair"; reuse_check["repaired"] = True
+                warnings.append("reuse mapping repaired: " + "; ".join(reasons))
+            else:
+                reuse_check["action"] = "redo" if reuse_check["mismatched"] else "repair"
+                exc = InputError("reuse mapping needs repair-or-redo: %s. Re-run with --repair-reuse to repair the confirmed rules and re-record the current input hashes, or re-run without --reuse (redo)" % "; ".join(reasons))
+                exc.reuse_check = reuse_check; raise exc
     sections = _panel_visible_stroke(_font_fallback_stacks(sections, figures), warnings)
     items = contract_items(case, spec); svg_contract = [p for _k, p, _l in items if p.lower().endswith(".svg")]
     raster_contract = [p for _k, p, _l in items if p.lower().endswith(RASTER_EXT)]; vector_figs = [f for f in figures if not f["raster"]]; raster_figs = [f for f in figures if f["raster"]]
-    mapping_targets = [MAPPING_NAME]
-    for _key, path, _lst in items:
+    mapping_targets = [MAPPING_NAME]; style_check_targets = []
+    for key, path, _lst in items:
         if os.path.basename(path) == RESULT_NAME or not path.lower().endswith(".json"): continue
+        kfold = (key or "").strip().casefold()
+        if kfold in STYLE_CHECK_KEY_ALIASES:
+            if os.path.normpath(path) not in [os.path.normpath(t) for t in style_check_targets]: style_check_targets.append(path)
+            continue
         if os.path.normpath(path) not in [os.path.normpath(t) for t in mapping_targets]: mapping_targets.append(path)
     if svg_contract and len(svg_contract) != len(vector_figs):
         warnings.append("contract lists %d svg files but %d vector figures found; " "extra figures keep their input names" % (len(svg_contract), len(vector_figs)))
@@ -722,7 +814,8 @@ def build_context(args, in_dir, out_dir, case):
             if isinstance(case.get(key), str) and case[key].strip(): ok_status = case[key].strip()
     return {"in_dir": in_dir, "out_dir": out_dir, "sdir": sdir, "case": case, "spec": spec, "style_raw": style_raw, "sections": sections, "assets": resolved, "alias": alias,
             "terms": terms, "figures": figures, "contract": items, "calls": calls, "png_auto": png_auto,
-            "success_value": ok_status, "warnings": warnings, "reuse": mapping, "mapping_targets": mapping_targets}
+            "success_value": ok_status, "warnings": warnings, "reuse": mapping, "reuse_check": reuse_check,
+            "mapping_targets": mapping_targets, "style_check_targets": style_check_targets}
 def process(ctx, args):
     resolver = Resolver(ctx["assets"], ctx["alias"], ctx["terms"], strict=bool(getattr(args, "strict_labels", False)))
     taken, symbols = {}, {}
@@ -801,14 +894,23 @@ def write_outputs(ctx, trees, metas, extras):
         dst = os.path.join(out_dir, "assets", os.path.basename(ctx["assets"][role])); os.makedirs(os.path.dirname(dst), exist_ok=True); shutil.copyfile(ctx["assets"][role], dst)
     for tree, meta in zip(trees, metas):
         if tree is not None:
-            attach_symbols(tree, meta.get("roles", []), extras["symbols"]); write_tree(tree, os.path.join(out_dir, meta["output"]))
+            attach_symbols(tree, meta.get("roles", []), extras["symbols"]); path = os.path.join(out_dir, meta["output"]); write_tree(tree, path)
+            meta["master_sha256"] = file_sha256(path); meta["master_bytes"] = os.path.getsize(path)
     for fig, meta in zip(ctx["figures"], metas):
         if meta.get("raster"):
             dst = os.path.join(out_dir, meta["output"]); os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True); shutil.copyfile(fig["input"], dst)
+            meta["copy_sha256"] = file_sha256(dst)
+def write_mapping(ctx, metas):
+    out_dir = ctx["out_dir"]; used = sorted(set(r for meta in metas for r in meta.get("roles", [])))
     figures_rec = {}
     for fig, meta in zip(ctx["figures"], metas):
         rec = {"input": meta["input"], "output": meta.get("output"), "icons": meta.get("icons", 0), "raster": bool(meta.get("raster"))}
         rec["sha256"] = file_sha256(fig["input"])
+        if meta.get("master_sha256"): rec["output_sha256"] = meta["master_sha256"]
+        if meta.get("copy_sha256"): rec["copy_sha256"] = meta["copy_sha256"]
+        if meta.get("png_sha256"):
+            rec["derived"] = [{"kind": "png_preview", "path": meta.get("png"), "sha256": meta["png_sha256"],
+                               "derived_from": meta.get("output"), "source_sha256": meta.get("master_sha256")}]
         figures_rec[meta["key"]] = rec
     style_sections = {sec["name"]: {"selectors": sec["selectors"], "props": sec["props"]} for sec in ctx["sections"]}
     font_stacks = [([p.strip() for p in sec["props"]["font-family"].split(",")] if "," in sec["props"]["font-family"] else sec["props"]["font-family"])
@@ -844,7 +946,14 @@ def render_pngs(ctx, metas):
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             payload = {"ok": False, "error": str(exc)}
         entry = {"figure": meta["key"], "png": meta["png"]}
-        if payload.get("ok"): entry["backend"] = payload.get("backend"); previews.append(entry)
+        if payload.get("ok") and payload.get("svg") and os.path.realpath(payload.get("svg")) != os.path.realpath(svg_abs):
+            payload = {"ok": False, "error": "preview rendered from a different source than the SVG master %s" % meta["output"]}
+        if payload.get("ok") and os.path.isfile(png_abs) and os.path.getsize(png_abs) > 0:
+            entry["backend"] = payload.get("backend"); entry["source"] = meta["output"]
+            entry["derived_from"] = meta["output"]; entry["source_sha256"] = meta.get("master_sha256")
+            entry["sha256"] = file_sha256(png_abs)
+            meta["png_sha256"] = entry["sha256"]; meta["png_source_sha256"] = meta.get("master_sha256")
+            previews.append(entry)
         else:
             entry["reason"] = payload.get("error") or "render failed without detail"; failed.append(entry)
     return previews, failed
@@ -891,7 +1000,187 @@ def verify_figure(ctx, fig, meta, sym_roles, raster_roles):
     for sec in ctx["sections"]:
         hits = sum(1 for el in style_candidates(out_root, sec, pm) if all(el.get(k) == str(v) for k, v in sec["props"].items()))
         if hits != meta.get("style_stats", {}).get(sec["name"], 0): style_ok = False
-    res["style_applied"] = style_ok; res["svg_editable"] = local(out_root.tag) == "svg" and out_root.get("viewBox") is not None; return res
+    res["style_applied"] = style_ok; res["svg_editable"] = local(out_root.tag) == "svg" and out_root.get("viewBox") is not None
+    out_path = os.path.join(ctx["out_dir"], meta["output"])
+    res["master_hash_matches"] = (file_sha256(out_path) == meta.get("master_sha256")) if meta.get("master_sha256") else True
+    if meta.get("png_sha256"):
+        png_abs = os.path.join(ctx["out_dir"], meta.get("png"))
+        res["derived_png_matches_master"] = bool(os.path.isfile(png_abs) and file_sha256(png_abs) == meta["png_sha256"]
+                                                 and meta.get("png_source_sha256") == meta.get("master_sha256"))
+    return res
+def _norm_color_vals(text):
+    return [c.lower() for c in COLOR_VALUE_RE.findall(text)] if isinstance(text, str) else []
+def _declared_palette(sections):
+    colors = set()
+    for sec in sections or []:
+        for key, val in (sec.get("props") or {}).items():
+            if key == "font-family": continue
+            colors.update(_norm_color_vals(val))
+    return sorted(colors)
+def _font_whitelist(sections):
+    fulls = set()
+    for sec in sections or []:
+        ff = (sec.get("props") or {}).get("font-family")
+        if isinstance(ff, str) and ff.strip(): fulls.add(ff.strip())
+    return sorted(fulls)
+def _font_size_whitelist(sections):
+    sizes = set()
+    for sec in sections or []:
+        props = sec.get("props") or {}
+        if "font-size" in props:
+            v = props["font-size"]; sizes.add(str(v)); sizes.add(fmt(v) if isinstance(v, (int, float)) else str(v))
+    return sorted(sizes)
+def _inline_prop(el, key):
+    for decl in (el.get("style") or "").split(";"):
+        if ":" in decl:
+            k, v = decl.split(":", 1)
+            if k.strip().lower() == key: return v.strip()
+    return None
+def _float_attr(el, name, default=0.0):
+    raw = el.get(name)
+    if raw is None: return default
+    m = re.match(r"\s*([-+]?[0-9.]+(?:[eE][-+]?\d+)?)", str(raw))
+    return float(m.group(1)) if m else default
+def _font_size_of(el):
+    raw = el.get("font-size") or _inline_prop(el, "font-size")
+    if raw is None: return 13.0
+    try: return float(re.sub(r"[a-z%]+$", "", str(raw).strip(), flags=re.I))
+    except ValueError: return 13.0
+def _translate_sum(el, pm):
+    tx = ty = 0.0; node = el
+    while node is not None:
+        tr = node.get("transform") or ""
+        for m in re.finditer(r"translate\(\s*([-+]?[0-9.]+(?:[eE][-+]?\d+)?)(?:[\s,]+([-+]?[0-9.]+(?:[eE][-+]?\d+)?))?\s*\)", tr):
+            tx += float(m.group(1)); ty += float(m.group(2) or 0)
+        node = pm.get(node)
+    return tx, ty
+def _text_width(txt, size):
+    w = 0.0
+    for ch in txt:
+        if ord(ch) >= 0x2e80: w += size
+        elif ch == " ": w += size * 0.33
+        else: w += size * 0.55
+    return w
+def _text_bbox(el, pm):
+    size = _font_size_of(el); dx, dy = _translate_sum(el, pm)
+    x = _float_attr(el, "x") + dx; y = _float_attr(el, "y") + dy
+    w = _text_width(text_content(el), size); anchor = (el.get("text-anchor") or _inline_prop(el, "text-anchor") or "start").strip().lower()
+    if anchor == "middle": x -= w / 2.0
+    elif anchor == "end": x -= w
+    top = y - size * 0.8
+    return {"x": round(x, 2), "y": round(top, 2), "w": round(w, 2), "h": round(size * 1.05, 2)}
+def _label_name(el):
+    return el.get("id") or (text_content(el).strip()[:40] or local(el.tag))
+def run_style_check(ctx, metas):
+    """Write style_check.json: palette / font family / font size whitelists, label
+    collisions & overflow, and provenance of every icon + asset copy. Lint only:
+    findings are warnings and never flip status to partial."""
+    out_dir = ctx["out_dir"]
+    palette = _declared_palette(ctx["sections"]); fonts = _font_whitelist(ctx["sections"]); sizes = _font_size_whitelist(ctx["sections"])
+    out_of_palette, font_viol, size_viol, collisions, overflows, icons, icon_viol = [], [], [], [], [], [], []
+    checked = []
+    for meta in metas:
+        if meta.get("raster"): continue
+        checked.append(meta["key"]); root = parse_svg(os.path.join(out_dir, meta["output"])); pm = parent_map(root)
+        seen = set()
+        for sec in ctx["sections"]:
+            for el in style_candidates(root, sec, pm):
+                if id(el) in seen: continue
+                seen.add(id(el))
+                for attr in ("fill", "stroke", "color", "stop-color"):
+                    for col in _norm_color_vals(el.get(attr)):
+                        if palette and col not in palette:
+                            out_of_palette.append({"figure": meta["key"], "element": local(el.tag), "id": el.get("id") or "", "attribute": attr, "value": col})
+        for el in _outside(root, "text"):
+            ff = el.get("font-family")
+            if fonts and (not ff or ff.strip() not in fonts):
+                font_viol.append({"figure": meta["key"], "text": _label_name(el), "value": ff})
+            fs = el.get("font-size")
+            if sizes and (fs is None or str(fs).strip() not in sizes):
+                size_viol.append({"figure": meta["key"], "text": _label_name(el), "value": fs})
+        vb = parse_viewbox(root)
+        texts = [(el, _text_bbox(el, pm)) for el in _outside(root, "text") if text_content(el).strip()]
+        if vb:
+            for el, b in texts:
+                if b["x"] < vb[0] - 0.5 or b["y"] < vb[1] - 0.5 or b["x"] + b["w"] > vb[0] + vb[2] + 0.5 or b["y"] + b["h"] > vb[1] + vb[3] + 0.5:
+                    overflows.append({"figure": meta["key"], "text": _label_name(el), "bbox": b})
+        for i in range(len(texts)):
+            for j in range(i + 1, len(texts)):
+                a, b = texts[i][1], texts[j][1]
+                ox = min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"])
+                oy = min(a["y"] + a["h"], b["y"] + b["h"]) - max(a["y"], b["y"])
+                if ox > 1 and oy > 1:
+                    collisions.append({"figure": meta["key"], "a": _label_name(texts[i][0]), "b": _label_name(texts[j][0]), "overlap": [round(ox, 1), round(oy, 1)]})
+        roles_by_icon = {r.get("icon"): r.get("role") for r in meta.get("icon_roles", [])}
+        sids = set(el.get("id") for el in root.iter(q("symbol")) if is_str_el(el))
+        svg_dir = os.path.dirname(os.path.abspath(os.path.join(out_dir, meta["output"])))
+        for el in root.iter(q("svg")):
+            if el.get("class") != "asset-icon": continue
+            child = el[0] if len(el) else None
+            href = (child.get(XHREF) or child.get("href") or "") if child is not None else ""
+            tag = local(child.tag) if child is not None else ""
+            role = roles_by_icon.get(el.get("id")); ok = False
+            if role in ctx["assets"]:
+                if tag == "image":
+                    full = href if os.path.isabs(href) else os.path.normpath(os.path.join(svg_dir, href))
+                    ok = bool(href) and os.path.isfile(full)
+                else:
+                    ok = href.startswith("#") and href[1:] in sids
+            rec = {"figure": meta["key"], "icon": el.get("id"), "role": role, "tag": tag, "href": href}
+            icons.append(rec)
+            if not ok: icon_viol.append(dict(rec, reason="icon href is not resolved from an assets_map role (missing symbol or image file)"))
+    asset_copies = []
+    for role in sorted(set(r for meta in metas for r in meta.get("roles", []))):
+        src = ctx["assets"][role]; copy_rel = "assets/" + os.path.basename(src); copy_abs = os.path.join(out_dir, copy_rel)
+        entry = {"role": role, "copy": copy_rel, "source_sha256": file_sha256(src), "copy_sha256": file_sha256(copy_abs) if os.path.isfile(copy_abs) else None}
+        entry["match"] = entry["copy_sha256"] == entry["source_sha256"]; asset_copies.append(entry)
+    out_of_palette.sort(key=lambda d: (d["figure"], d["element"], d["id"], d["attribute"], d["value"]))
+    font_viol.sort(key=lambda d: (d["figure"], d["text"])); size_viol.sort(key=lambda d: (d["figure"], d["text"]))
+    collisions.sort(key=lambda d: (d["figure"], d["a"], d["b"])); overflows.sort(key=lambda d: (d["figure"], d["text"]))
+    icons.sort(key=lambda d: (d["figure"], d["icon"] or "")); icon_viol.sort(key=lambda d: (d["figure"], d["icon"] or ""))
+    checks = {"palette": not out_of_palette, "font_family": not font_viol, "font_size": not size_viol,
+              "icon_sources": not icon_viol and all(c["match"] for c in asset_copies),
+              "label_collisions": not collisions, "label_overflow": not overflows}
+    issues = {"palette": len(out_of_palette), "font_family": len(font_viol), "font_size": len(size_viol),
+              "icon_sources": len(icon_viol) + sum(0 if c["match"] else 1 for c in asset_copies),
+              "label_collisions": len(collisions), "label_overflow": len(overflows)}
+    payload = {"schema": "series-style-check/1", "case_id": _case_id(ctx["case"], ctx["spec"]), "figures_checked": sorted(checked),
+               "palette": {"declared": palette, "out_of_palette": out_of_palette},
+               "font_family": {"whitelist": fonts, "violations": font_viol},
+               "font_size": {"whitelist": sizes, "violations": size_viol},
+               "label_collisions": collisions, "label_overflow": overflows,
+               "icon_sources": {"declared_roles": sorted(ctx["assets"]), "icons": icons, "violations": icon_viol, "asset_copies": asset_copies},
+               "summary": {"ok": all(checks.values()), "checks": checks, "issues": issues}}
+    targets = [STYLE_CHECK_NAME]
+    for rel in ctx.get("style_check_targets") or []:
+        if os.path.normpath(rel) not in [os.path.normpath(t) for t in targets]: targets.append(rel)
+    for rel in targets: write_json(os.path.join(out_dir, rel), payload)
+    summary = {"path": STYLE_CHECK_NAME, "outputs": targets, "ok": all(checks.values()), "checks": checks, "issues": issues}
+    warnings = []
+    if not summary["ok"]:
+        bad = ", ".join("%s=%d" % (k, v) for k, v in sorted(issues.items()) if v)
+        warnings.append("style_check reported issue(s): %s; see %s" % (bad, STYLE_CHECK_NAME))
+    return summary, warnings
+def build_artifacts(ctx, metas, previews, style_summary, mapping_outputs):
+    out_dir = ctx["out_dir"]; items = {}
+    def add(rel, kind, **extra):
+        if not isinstance(rel, str) or os.path.isabs(rel): return
+        full = os.path.join(out_dir, rel)
+        if not os.path.isfile(full): return
+        rec = {"path": rel.replace("\\", "/"), "kind": kind, "sha256": file_sha256(full)}; rec.update(extra); items[rec["path"]] = rec
+    for fig, meta in zip(ctx["figures"], metas):
+        if meta.get("raster"):
+            add(meta.get("output"), "raster_copy", figure=meta["key"], source_sha256=file_sha256(fig["input"]))
+        else:
+            add(meta.get("output"), "svg_master", figure=meta["key"])
+    for role in sorted(set(r for meta in metas for r in meta.get("roles", []))):
+        add("assets/" + os.path.basename(ctx["assets"][role]), "asset_copy", role=role)
+    for p in previews:
+        add(p.get("png"), "png_preview", figure=p.get("figure"), derived_from=p.get("derived_from"), source_sha256=p.get("source_sha256"))
+    for rel in mapping_outputs: add(rel, "style_mapping")
+    if style_summary:
+        for rel in style_summary.get("outputs") or []: add(rel, "style_check")
+    return [items[k] for k in sorted(items)]
 def compute_missing(items, out_dir):
     missing = []
     for key, path, _lst in items:
@@ -918,11 +1207,26 @@ def fill_contract(result, items, out_dir=None):
     for key, path in scalars: result[key] = path
     for key, vals in lists.items(): result[key] = vals
     return result
-def write_failed_result(out_dir, case, message, items, spec=None, in_dir=None):
+def write_failed_result(out_dir, case, message, items, spec=None, in_dir=None, reuse_check=None):
     result = {"case_id": _case_id(case, spec), "status": "failed", "error": _scrub_local_paths(message, in_dir), "problems": ["failed"], "figures": [], "model_calls": [], "failed_model_calls": [], "missing_required_outputs": [], "verify": {}}
+    if reuse_check is not None: result["reuse_check"] = reuse_check
     fill_contract(result, items)
     write_json(os.path.join(out_dir, result_rel_path(items)), result)
 _MACHINE_ABS_RE = re.compile(r"(?:[A-Za-z]:[\\/]|/)(?:[^\s:'\"<>|]+[\\/])+([^\s:'\"<>|,;)]+)")
+def write_skeleton(ctx):
+    """Early partial result.json: if the run dies unexpectedly after the input
+    is validated, a partial skeleton is on disk instead of nothing. It is
+    overwritten by the real result at the end of every normal path."""
+    mode = "online_model_and_vector_reuse" if ctx["calls"] else ("offline_vector_reuse" if ctx["assets"] else "offline_style_unify")
+    result = {"case_id": _case_id(ctx["case"], ctx["spec"]), "status": "partial", "stage": "processing",
+              "generation_mode": mode, "model_calls": ctx["calls"], "failed_model_calls": [], "figures": [],
+              "icons_replaced": 0, "verify": {}, "png_preview": [], "failed_png": [],
+              "missing_required_outputs": [], "warnings": list(ctx["warnings"]), "problems": ["incomplete"],
+              "limitations": ["run stopped before completion; this early skeleton is not a deliverable"]}
+    if ctx.get("reuse_check") is not None: result["reuse_check"] = ctx["reuse_check"]
+    fill_contract(result, ctx["contract"])
+    write_json(os.path.join(ctx["out_dir"], result_rel_path(ctx["contract"])), result)
+    return result
 def _scrub_local_paths(text, in_dir):
     """Keep error messages informative but free of machine-specific absolute paths."""
     if not text: return text
@@ -932,7 +1236,7 @@ def _load_spec_or_none(args):
     if not args.spec: return {}
     try: return load_json(args.spec)
     except InputError: return {}
-def partial_result(ctx, metas, previews, failed_png, verify, error, verify_run):
+def partial_result(ctx, metas, previews, failed_png, verify, error, verify_run, style_info=None):
     items = ctx["contract"]; missing = compute_missing(items, ctx["out_dir"]); failed_calls = [c for c in ctx["calls"] if c.get("ok") is False]
     mapping_outputs = [rel for rel in (ctx.get("mapping_targets") or []) if os.path.isfile(os.path.join(ctx["out_dir"], rel))]
     unresolved, no_match, term_reps, limitations, figures = [], [], [], [], []
@@ -948,11 +1252,18 @@ def partial_result(ctx, metas, previews, failed_png, verify, error, verify_run):
         no_match += [{"figure": meta["key"], "section": name} for name, hits in sorted(meta.get("style_stats", {}).items()) if hits == 0]
         if meta.get("raster"): limitations.append("%s: %s" % (meta["key"], meta.get("reason")))
         icons_total += meta.get("icons", 0)
-        figures.append({"key": meta["key"], "input": meta["input"], "output": meta.get("output"), "icons": meta.get("icons", 0), "labels": meta.get("labels", {}), "unresolved": meta.get("unresolved", []),
-                        "stage_detection": meta.get("stage_detection"),
-                        "raster": bool(meta.get("raster"))})
+        frec = {"key": meta["key"], "input": meta["input"], "output": meta.get("output"), "icons": meta.get("icons", 0), "labels": meta.get("labels", {}), "unresolved": meta.get("unresolved", []),
+                "stage_detection": meta.get("stage_detection"),
+                "raster": bool(meta.get("raster"))}
+        if meta.get("master_sha256"): frec["output_sha256"] = meta["master_sha256"]
+        if meta.get("png_sha256"):
+            frec["derived"] = [{"kind": "png_preview", "path": meta.get("png"), "sha256": meta["png_sha256"],
+                                "derived_from": meta.get("output"), "source_sha256": meta.get("master_sha256")}]
+        figures.append(frec)
     warnings = list(ctx["warnings"])
     warnings += ["style section %r matched 0 elements in figure %r" % (hit["section"], hit["figure"]) for hit in no_match]
+    style_summary, style_warnings = (style_info if style_info else (None, []))
+    warnings += style_warnings
     raster_assets = sorted(role for role, path in ctx["assets"].items() if path.lower().endswith(RASTER_EXT))
     if raster_assets:
         limitations.append("raster assets embedded via <image> (not pure vector): %s" % ", ".join(raster_assets))
@@ -971,8 +1282,18 @@ def partial_result(ctx, metas, previews, failed_png, verify, error, verify_run):
               "term_replacements": term_reps, "label_resolutions": label_resolutions,
               "unresolved_labels": unresolved,
               "limitations": limitations, "problems": problems}
+    if style_summary is not None:
+        artifacts = build_artifacts(ctx, metas, previews, style_summary, mapping_outputs)
+        result["artifacts"] = artifacts
+        result["artifacts_consistent"] = all(os.path.isfile(os.path.join(ctx["out_dir"], a["path"])) and file_sha256(os.path.join(ctx["out_dir"], a["path"])) == a["sha256"] for a in artifacts)
+    if ctx.get("reuse_check") is not None: result["reuse_check"] = ctx["reuse_check"]
     if error: result["error"] = _scrub_local_paths(error, ctx["in_dir"])
     fill_contract(result, items, ctx["out_dir"])
+    if style_summary is not None:
+        # a contract key literally named "style_check" keeps its path value;
+        # the lint summary then moves to "style_check_summary" so neither is lost
+        if "style_check" in result and not isinstance(result["style_check"], dict): result["style_check_summary"] = style_summary
+        else: result["style_check"] = style_summary
     if result.get("figures") is not figures: result["figure_details"] = figures
     write_json(os.path.join(ctx["out_dir"], result_rel_path(items)), result); return result
 def main(argv=None):
@@ -981,6 +1302,7 @@ def main(argv=None):
     ap.add_argument("--spec", help="explicit spec.json (paths relative to --input)"); ap.add_argument("--reuse", help="style_mapping.json from a previous run")
     ap.add_argument("--model-log", dest="model_log", help="calls.json of real model invocations"); ap.add_argument("--png", action="store_true", help="render PNG previews for every figure")
     ap.add_argument("--verify", action="store_true", help="re-read and verify structure invariants")
+    ap.add_argument("--repair-reuse", dest="repair_reuse", action="store_true", help="accept a --reuse mapping with missing keys or changed figure hashes, re-recording hashes")
     ap.add_argument("--strict-labels", action="store_true", help="disable level-4 reverse label matching and exit 2 on unresolved labels"); args = ap.parse_args(argv)
     in_dir, out_dir = os.path.abspath(args.input), os.path.abspath(args.output)
     if not os.path.isdir(in_dir): print("ERROR: --input directory not found: %s" % in_dir, file=sys.stderr); return 2
@@ -990,31 +1312,35 @@ def main(argv=None):
             case = load_json(case_path)
         except InputError as exc:
             spec = _load_spec_or_none(args)
-            write_failed_result(out_dir, None, str(exc), contract_items(None, spec), spec, in_dir)
+            write_failed_result(out_dir, None, str(exc), contract_items_safe(None, spec), spec, in_dir)
             print("ERROR: %s" % _scrub_local_paths(str(exc), in_dir), file=sys.stderr); return 2
     try:
         ctx = build_context(args, in_dir, out_dir, case)
     except InputError as exc:
         spec = _load_spec_or_none(args)
-        write_failed_result(out_dir, case, str(exc), contract_items(case, spec), spec, in_dir); print("ERROR: %s" % _scrub_local_paths(str(exc), in_dir), file=sys.stderr); return 2
+        write_failed_result(out_dir, case, str(exc), contract_items_safe(case, spec), spec, in_dir, getattr(exc, "reuse_check", None))
+        print("ERROR: %s" % _scrub_local_paths(str(exc), in_dir), file=sys.stderr); return 2
+    write_skeleton(ctx)
     try:
         trees, metas, extras = process(ctx, args)
         if args.strict_labels and extras["unresolved"]:
             raise InputError("unresolved labels: %s" % "; ".join( u["label"] or "<empty>" for u in extras["unresolved"]))
     except InputError as exc:
-        write_failed_result(out_dir, case, str(exc), ctx["contract"], ctx["spec"], in_dir); print("ERROR: %s" % _scrub_local_paths(str(exc), in_dir), file=sys.stderr); return 2
+        write_failed_result(out_dir, case, str(exc), ctx["contract"], ctx["spec"], in_dir, getattr(exc, "reuse_check", None) or ctx.get("reuse_check")); print("ERROR: %s" % _scrub_local_paths(str(exc), in_dir), file=sys.stderr); return 2
     except SemanticError as exc:
         partial_result(ctx, getattr(exc, "metas", []), [], [], {}, str(exc), False); print("PARTIAL: %s" % _scrub_local_paths(str(exc), in_dir), file=sys.stderr); return 3
     write_outputs(ctx, trees, metas, extras)
     previews, failed_png = [], []
     if args.png or ctx.get("png_auto"): previews, failed_png = render_pngs(ctx, metas)
+    write_mapping(ctx, metas)
     verify = {}
     if args.verify:
         sym_roles = {sym[0].get("id"): role for role, sym in extras["symbols"].items()}
         raster_roles = {"assets/" + os.path.basename(p): role for role, p in ctx["assets"].items() if p.lower().endswith(RASTER_EXT)}
         for fig, meta in zip(ctx["figures"], metas):
             verify[meta["key"]] = ({"skipped": "raster source figure"} if meta.get("raster") else verify_figure(ctx, fig, meta, sym_roles, raster_roles))
-    partial_result(ctx, metas, previews, failed_png, verify, None, args.verify)
+    style_summary, style_warnings = run_style_check(ctx, metas)
+    partial_result(ctx, metas, previews, failed_png, verify, None, args.verify, (style_summary, style_warnings))
     try:
         payload = load_json(os.path.join(out_dir, result_rel_path(ctx["contract"])))
     except InputError:

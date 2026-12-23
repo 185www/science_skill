@@ -238,8 +238,9 @@ def test_paired_t(fx):
           approx(sw["W"], 0.942138947, 1e-8) and approx(sw["p"], 0.632241109011008, 1e-8), sw)
     check("paired_t: result.json contract fields + sha256 + case_id",
           all(k in res for k in ("case_id", "status", "script_version", "analysis", "report",
-                                 "audit", "plots", "script", "warnings", "limitations", "inputs"))
-          and len(res["inputs"]["sha256"]) == 64 and res["script_version"] == "2.2.0", res)
+                                 "audit", "plots", "script", "warnings", "limitations",
+                                 "plan", "assumptions", "inputs"))
+          and len(res["inputs"]["sha256"]) == 64 and res["script_version"] == "2.3.0", res)
     check("paired_t: artifacts exist (analysis/report/audit/plots/script copy/sorted_audit)",
           all((out / f).is_file() for f in ("analysis.json", "report.md", "audit.json",
                                             "group_plot.svg", "analyze.py", "sorted_audit.csv",
@@ -747,6 +748,8 @@ def test_sqlite(fx):
     rc, so, se, res = run("sqlite_extract.py", ["--input", str(csv_as_db)], out)
     check("sqlite non-.db suffix: exit 2 failed 'not a SQLite file'",
           rc == 2 and res["status"] == "failed" and "not a SQLite file" in res["error"], res)
+    check("sqlite error message uses basename only (no temp-directory path leak)",
+          str(C.root) not in res["error"], res["error"])
     for name in ("sq_basic", "sq_corrupt", "sq_blob"):
         pass
     # analysis on the SQLite input directly (read-only SELECT through d2_common)
@@ -764,6 +767,265 @@ def test_sqlite(fx):
     check("stat_run auto on .db routes to sqlite_extract: exit 0 ok data.csv written",
           rc == 0 and res["status"] == "ok" and (out / "data.csv").is_file()
           and res["analysis"] == "extraction.json", (rc, res and res.get("error")))
+
+def test_plan_assumptions_and_verify(fx):
+    import sys as _sys
+    _sys.path.insert(0, str(SKILL_DIR))
+    import d2_common
+    # ---- independent --test auto: normal + equal variance -> Student t (documented switch)
+    out = C.tmp_out("plan_ind_auto")
+    rc, so, se, res = run("analyze.py", ["--input", str(fx / "two.csv"), "--design", "independent",
+                                         "--arm", "group", "--value", "value", "--unit", "specimen",
+                                         "--test", "auto"], out)
+    an = read_json(out / "analysis.json") if rc == 0 else {}
+    plan = read_json(out / "analysis_plan.json") if (out / "analysis_plan.json").is_file() else {}
+    ass = read_json(out / "assumptions.json") if (out / "assumptions.json").is_file() else {}
+    comp = (an.get("comparisons") or [{}])[0]
+    check("analyze --test auto (normal, equal variance): picks Student t and records the switch",
+          rc == 0 and res["status"] == "ok" and an.get("test") == "student"
+          and an.get("assumption_driven_switch") is True
+          and ass.get("recommended_test") == "student" and ass.get("chosen_test") == "student"
+          and ass.get("assumption_driven_switch") is True,
+          (rc, an.get("test"), ass.get("chosen_test")))
+    check("analysis_plan.json carries hypotheses/alpha/planned_tests/multiplicity/missing rule/effect size",
+          plan.get("alpha") == 0.05 and plan.get("ci_level") == 0.95
+          and (plan.get("planned_tests") or [{}])[0].get("id") == "primary"
+          and (plan.get("multiplicity") or {}).get("method") == "none"
+          and "complete-case" in (plan.get("missing_data") or {}).get("rule", "")
+          and (plan.get("effect_size") or {}).get("primary") == "cohens_d"
+          and res.get("plan") == "analysis_plan.json"
+          and res.get("assumptions") == "assumptions.json", plan)
+    checks = {c.get("check"): c for c in ass.get("checks", [])}
+    check("assumptions.json records sample_size/normality/variance_homogeneity with pass values",
+          checks.get("sample_size", {}).get("passed") is True
+          and checks.get("normality", {}).get("passed") is True
+          and checks.get("variance_homogeneity", {}).get("passed") is True
+          and "selection_rule" in ass, checks)
+    check("comparison record: estimate/CI/effect size/p_raw/p_adjusted/n with consistent verdict",
+          comp.get("estimate") is not None and comp.get("ci_lower") is not None
+          and comp.get("ci_upper") is not None
+          and (comp.get("effect_size") or {}).get("name") == "cohens_d"
+          and comp.get("p_raw") is not None and comp.get("p_adjusted") == comp.get("p_raw")
+          and comp.get("n") == 20 and comp.get("correction") == "none"
+          and (comp.get("conclusion") or {}).get("conclusion_consistent") is True
+          and (comp.get("conclusion") or {}).get("significant_adjusted") is True, comp)
+    check("planned vs reported reconciliation: omitted/unexpected lists empty on a complete run",
+          res.get("omitted_tests") == [] and res.get("unexpected_tests") == []
+          and an.get("test_reconciliation", {}).get("planned_tests") == ["primary"]
+          and an.get("test_reconciliation", {}).get("reported_tests") == ["primary"],
+          an.get("test_reconciliation"))
+    # ---- independent --test auto: non-normal small groups -> Mann-Whitney
+    skew = write(fx / "skew2.csv", "specimen,group,value\n" + "".join(
+        "a%d,A,%s\n" % (i, v) for i, v in enumerate([1, 1, 1, 1, 1, 1, 1, 2])) + "".join(
+        "b%d,B,%s\n" % (i, v) for i, v in enumerate([1, 1, 1, 1, 1, 1, 1, 3])))
+    out = C.tmp_out("plan_mwu_auto")
+    rc, so, se, res = run("analyze.py", ["--input", str(skew), "--design", "independent",
+                                         "--arm", "group", "--value", "value", "--unit", "specimen",
+                                         "--test", "auto"], out)
+    an = read_json(out / "analysis.json") if rc == 0 else {}
+    ass = read_json(out / "assumptions.json") if (out / "assumptions.json").is_file() else {}
+    chk = {c.get("check"): c for c in ass.get("checks", [])}
+    check("analyze --test auto (non-normal, n<30): switches to Mann-Whitney, limitation recorded",
+          rc == 0 and an.get("test") == "mannwhitney" and ass.get("chosen_test") == "mannwhitney"
+          and ass.get("assumption_driven_switch") is True
+          and chk.get("normality", {}).get("passed") is False
+          and (an.get("comparisons") or [{}])[0].get("p_raw") == an.get("primary", {}).get("p"),
+          (an.get("test"), chk.get("normality")))
+    # ---- post hoc downgrade (subset chosen from 3 cleaned groups)
+    out = C.tmp_out("plan_posthoc")
+    rc, so, se, res = run("analyze.py", ["--input", str(fx / "three.csv"), "--design", "independent",
+                                         "--arm", "group", "--value", "value", "--unit", "specimen",
+                                         "--group-a", "ctrl", "--group-b", "high"], out)
+    an = read_json(out / "analysis.json") if rc == 0 else {}
+    comp = (an.get("comparisons") or [{}])[0]
+    rep = (out / "report.md").read_text(encoding="utf-8") if (out / "report.md").is_file() else ""
+    check("analyze subset of 3 groups: post_hoc flagged, conclusion downgraded, warning recorded",
+          rc == 0 and an.get("post_hoc") is True and res.get("post_hoc") is True
+          and comp.get("post_hoc") is True
+          and (comp.get("conclusion") or {}).get("conclusion", "").startswith("post_hoc")
+          and "POST HOC" in rep and any("post hoc" in w for w in res.get("warnings", [])),
+          (an.get("post_hoc"), comp.get("conclusion")))
+    # ---- data quality from audit feeds the plan (missing/duplicate/conflict)
+    A = [5.1, 4.8, 5.6, 5.0, 4.9, 5.3, 5.2, 4.7, 5.4, 5.5]
+    B = [6.2, 5.9, 6.8, 6.1, 6.0, 6.5, 6.3, 5.8, 6.6, 6.4]
+    rows = ["specimen,group,value\n"]
+    rows += ["A%d,ctrl,%s\n" % (i + 1, v) for i, v in enumerate(A)]
+    rows += ["B%d,drug,%s\n" % (i + 1, v) for i, v in enumerate(B)]
+    rows.append("A1,ctrl,5.1\n")
+    rows += ["S97,ctrl,NA\n", "S98,drug,NA\n", "S99,ctrl,\n", "S100,drug,.\n"]
+    rows += ["X1,ctrl,5.5\n", "X1,drug,6.5\n"]
+    dirty = write(fx / "dirty.csv", "".join(rows))
+    out = C.tmp_out("plan_dirty")
+    rc, so, se, res = run("analyze.py", ["--input", str(dirty), "--design", "independent",
+                                         "--arm", "group", "--value", "value", "--unit", "specimen"], out)
+    plan = read_json(out / "analysis_plan.json") if rc == 0 else {}
+    ass = read_json(out / "assumptions.json") if (out / "assumptions.json").is_file() else {}
+    md = plan.get("missing_data", {})
+    check("cleaning audit feeds analysis_plan missing_data (27 input, 7 excluded: 4 incomplete, 1 dup, 2 conflict)",
+          rc == 0 and md.get("input_rows") == 27 and md.get("excluded_rows") == 7
+          and md.get("by_action", {}).get("incomplete") == 4
+          and md.get("by_action", {}).get("duplicate") == 1
+          and md.get("by_action", {}).get("conflict") == 2
+          and approx(md.get("exclusion_rate"), 7 / 27.0)
+          and (ass.get("data_quality") or {}).get("excluded_rows") == 7, md)
+    check("more than 20% excluded rows triggers a warning and a limitation",
+          rc == 0 and any("more than 20%" in w for w in res.get("warnings", []))
+          and any("more than 20%" in l for l in res.get("limitations", [])), res.get("warnings"))
+    # ---- ANOVA plan / assumptions / unified comparisons
+    out = C.tmp_out("plan_anova")
+    rc, so, se, res = run("welch_anova.py", ["--input", str(fx / "three.csv"), "--group", "group",
+                                             "--value", "value", "--unit", "specimen", "--kruskal"], out)
+    an = read_json(out / "anova.json") if rc == 0 else {}
+    plan = read_json(out / "analysis_plan.json") if (out / "analysis_plan.json").is_file() else {}
+    ass = read_json(out / "assumptions.json") if (out / "assumptions.json").is_file() else {}
+    pids = [t.get("id") for t in plan.get("planned_tests", [])]
+    comps = an.get("comparisons", [])
+    check("ANOVA analysis_plan.json: omnibus + 3 pairwise planned tests, Holm family size 3",
+          rc == 0 and pids == ["omnibus", "pair:ctrl|drug", "pair:ctrl|high", "pair:drug|high"]
+          and plan.get("multiplicity", {}).get("method") == "holm"
+          and plan.get("multiplicity", {}).get("family_size") == 3
+          and res.get("plan") == "analysis_plan.json"
+          and res.get("assumptions") == "assumptions.json",
+          (pids, plan.get("multiplicity")))
+    chk = {c.get("check"): c for c in ass.get("checks", [])}
+    check("ANOVA assumptions.json: normality/variance/group_count checks, Welch chosen without switch",
+          ass.get("chosen_test") == "welch_anova" and ass.get("recommended_test") == "welch_anova"
+          and ass.get("assumption_driven_switch") is False
+          and chk.get("group_count", {}).get("passed") is True
+          and chk.get("normality", {}).get("passed") is True
+          and chk.get("variance_homogeneity", {}).get("passed") is True
+          and "selection_rule" in ass, (ass.get("chosen_test"), chk))
+    pw = an.get("pairwise", [])
+    check("ANOVA comparisons: estimate/CI/effect/p_raw/p_adjusted/n, consistent with pairwise and CI",
+          len(comps) == 3 and len(pw) == 3
+          and comps[0]["p_raw"] == pw[0]["p"] and comps[0]["p_adjusted"] == pw[0]["adjusted_p"]
+          and comps[0]["ci_lower"] == pw[0]["ci_lower"] and comps[0]["ci_upper"] == pw[0]["ci_upper"]
+          and comps[0]["n"] == pw[0]["n"] == 20 and comps[0]["correction"] == "holm"
+          and (comps[0].get("effect_size") or {}).get("name") == "cohens_d"
+          and all(c["conclusion"]["conclusion_consistent"] is True for c in comps)
+          and all(c["conclusion"]["significant_adjusted"] is True for c in comps)
+          and comps[0]["conclusion"]["ci_excludes_zero"] is True, comps[:1])
+    check("ANOVA planned vs reported: omitted_tests and unexpected_tests empty",
+          res.get("omitted_tests") == [] and res.get("unexpected_tests") == []
+          and an.get("test_reconciliation", {}).get("planned_tests") == pids
+          and an.get("test_reconciliation", {}).get("reported_tests") == pids,
+          an.get("test_reconciliation"))
+    # ---- ANOVA --test auto: non-normal groups -> Kruskal-Wallis primary
+    s3 = write(fx / "skew3.csv", "specimen,group,value\n" + "".join(
+        [("a%d,A,%s\n" % (i, v)) for i, v in enumerate([1, 1, 1, 1, 1, 2, 2, 3])]
+        + [("b%d,B,%s\n" % (i, v)) for i, v in enumerate([1, 1, 1, 1, 2, 2, 3, 5])]
+        + [("c%d,C,%s\n" % (i, v)) for i, v in enumerate([1, 1, 1, 2, 2, 3, 4, 6])]))
+    out = C.tmp_out("plan_anova_auto")
+    rc, so, se, res = run("welch_anova.py", ["--input", str(s3), "--group", "group", "--value", "value",
+                                             "--unit", "specimen", "--test", "auto"], out)
+    an = read_json(out / "anova.json") if rc == 0 else {}
+    ass = read_json(out / "assumptions.json") if (out / "assumptions.json").is_file() else {}
+    rep = (out / "report.md").read_text(encoding="utf-8") if (out / "report.md").is_file() else ""
+    chk = {c.get("check"): c for c in ass.get("checks", [])}
+    check("ANOVA --test auto (non-normal): Kruskal-Wallis becomes primary, switch recorded",
+          rc == 0 and an.get("primary_test") == "kruskal_wallis"
+          and (an.get("kruskal_wallis") or {}).get("H") is not None
+          and ass.get("chosen_test") == "kruskal_wallis"
+          and ass.get("assumption_driven_switch") is True
+          and chk.get("normality", {}).get("passed") is False
+          and "PRIMARY" in rep and "Kruskal-Wallis" in rep,
+          (an.get("primary_test"), chk.get("normality")))
+    # ---- ANOVA post hoc: 3 of 4 groups -> downgraded
+    four = write(fx / "four4.csv", "specimen,group,value\n" + "".join(
+        "d%d,D,%s\n" % (i, v) for i, v in enumerate([8.5, 8.8, 8.2, 8.9, 8.4, 8.7, 8.3, 8.6]))
+        + THREE_CSV.split("\n", 1)[1])
+    out = C.tmp_out("plan_anova_posthoc")
+    rc, so, se, res = run("welch_anova.py", ["--input", str(four), "--group", "group", "--value", "value",
+                                             "--unit", "specimen", "--groups", "ctrl,drug,high"], out)
+    an = read_json(out / "anova.json") if rc == 0 else {}
+    rep = (out / "report.md").read_text(encoding="utf-8") if (out / "report.md").is_file() else ""
+    check("ANOVA --groups subset of 4: post_hoc flagged and pairwise conclusions downgraded",
+          rc == 0 and an.get("post_hoc") is True and res.get("post_hoc") is True
+          and all(c.get("post_hoc") is True for c in an.get("comparisons", []))
+          and all(c["conclusion"]["conclusion"].startswith("post_hoc")
+                  for c in an.get("comparisons", []))
+          and "POST HOC" in rep,
+          (an.get("post_hoc"), (an.get("comparisons") or [{}])[0].get("conclusion")))
+    # ---- reconcile_tests unit check: planned but unreported -> omitted
+    rec = d2_common.reconcile_tests([{"id": "a"}, {"id": "b"}, {"id": "c"}],
+                                    [{"id": "a", "p": 0.1}, {"id": "c", "p": 0.2}])
+    check("reconcile_tests: planned-but-unreported tests land in omitted_tests",
+          rec["omitted_tests"] == ["b"] and rec["unexpected_tests"] == []
+          and rec["reported_tests"] == ["a", "c"], rec)
+    # ---- regression plan / assumptions / comparisons
+    out = C.tmp_out("plan_reg")
+    rc, so, se, res = run("regression.py", ["--input", str(fx / "reg.csv"), "--y", "y", "--x", "x1,x2,x3",
+                                            "--unit", "id", "--order-by", "run"], out)
+    an = read_json(out / "regression.json") if (out / "regression.json").is_file() else {}
+    plan = read_json(out / "analysis_plan.json") if (out / "analysis_plan.json").is_file() else {}
+    ass = read_json(out / "assumptions.json") if (out / "assumptions.json").is_file() else {}
+    pids = [t.get("id") for t in plan.get("planned_tests", [])]
+    chk = {c.get("check"): c for c in ass.get("checks", [])}
+    comps = an.get("comparisons", [])
+    check("regression plan/assumptions: overall F + coefficients planned, checks recorded, HC3 rec",
+          rc == 0 and pids == ["overall_f", "coef:intercept", "coef:x1", "coef:x2", "coef:x3"]
+          and all(k in chk for k in ("sample_size", "residual_normality", "homoscedasticity",
+                                     "multicollinearity", "independence"))
+          and chk.get("residual_normality", {}).get("passed") is True
+          and chk.get("homoscedasticity", {}).get("passed") is True
+          and ass.get("recommended_test") == "ols_classical"
+          and ass.get("chosen_test") == "ols_classical+HC3_sensitivity"
+          and ass.get("assumption_driven_switch") is False
+          and res.get("omitted_tests") == [] and res.get("unexpected_tests") == [],
+          (pids, chk))
+    check("regression comparisons: per-term estimate/CI/standardized beta/p/n and p_adjusted=p_raw",
+          len(comps) == 4 and comps[1]["n"] == 40 and comps[1]["p_adjusted"] == comps[1]["p_raw"]
+          and (comps[1].get("effect_size") or {}).get("name") == "standardized_beta"
+          and comps[1]["ci_lower"] < comps[1]["estimate"] < comps[1]["ci_upper"]
+          and comps[0].get("effect_size") is None
+          and comps[1]["conclusion"]["conclusion_consistent"] is True, comps[1])
+    # ---- --verify: replay ok, byte-identical rerun, tamper -> failed
+    out = C.tmp_out("verify_paired")
+    args = ["--input", str(fx / "paired.csv"), "--pair", "base:comp", "--unit", "specimen", "--verify"]
+    rc, so, se, res = run("analyze.py", args, out)
+    check("analyze --verify: rc 0, verify.status ok, artifacts compared, verify block in result.json",
+          rc == 0 and res.get("status") == "ok"
+          and res.get("verify", {}).get("status") == "ok"
+          and res["verify"].get("mismatched_files") == []
+          and res["verify"].get("files_compared", 0) >= 9
+          and res["verify"].get("replay_exit_code") == 0, res.get("verify"))
+    out_b = C.tmp_out("verify_paired_b")
+    run("analyze.py", args, out_b)
+    check("--verify rerun byte-identical (verify block is deterministic)",
+          dir_digest(out) == dir_digest(out_b))
+    apath = out / "analysis.json"
+    apath.write_text(apath.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    res2, ok = d2_common.apply_verify(out, res, SKILL_DIR / "analyze.py",
+                                      args + ["--out", str(out)])
+    after = read_json(out / "result.json")
+    check("apply_verify mismatch: status failed, stage verify, only tampered file named, result rewritten",
+          ok is False and res2.get("status") == "failed" and res2.get("stage") == "verify"
+          and res2.get("verify", {}).get("mismatched_files") == ["analysis.json"]
+          and after.get("status") == "failed" and after.get("stage") == "verify"
+          and "analysis.json" in after.get("error", ""),
+          res2.get("verify"))
+    # --verify on the other modules + stat_run forwarding
+    out = C.tmp_out("verify_anova")
+    rc, so, se, res = run("welch_anova.py", ["--input", str(fx / "three.csv"), "--group", "group",
+                                             "--value", "value", "--unit", "specimen", "--verify"], out)
+    check("welch_anova --verify: rc 0 and verify ok", rc == 0
+          and res.get("verify", {}).get("status") == "ok", res.get("verify"))
+    out = C.tmp_out("verify_reg")
+    rc, so, se, res = run("regression.py", ["--input", str(fx / "reg.csv"), "--y", "y", "--x", "x1,x2",
+                                            "--verify"], out)
+    check("regression --verify: rc 0 and verify ok", rc == 0
+          and res.get("verify", {}).get("status") == "ok", res.get("verify"))
+    out = C.tmp_out("verify_sql")
+    rc, so, se, res = run("sqlite_extract.py", ["--input", str(fx / "trial.db"), "--table", "测定结果",
+                                                "--columns", "编号,组别,活性", "--verify"], out)
+    check("sqlite_extract --verify: rc 0 and verify ok (db read-only replay)",
+          rc == 0 and res.get("verify", {}).get("status") == "ok"
+          and (out / "data.csv").is_file(), res.get("verify"))
+    out = C.tmp_out("verify_route")
+    rc, so, se, res = run("stat_run.py", ["--input", str(fx / "two.csv"), "--verify"], out)
+    check("stat_run --verify forwards to the target module: rc 0 and verify ok",
+          rc == 0 and res.get("verify", {}).get("status") == "ok"
+          and res.get("analysis") == "analysis.json", res.get("verify"))
 
 def test_encoding_and_ragged(fx):
     u16 = fx / "u16.csv"
@@ -1024,8 +1286,9 @@ def scipy_crosscheck():
         checks.append(("paired t/p vs scipy.ttest_rel", approx(paired["primary"]["t"], float(r.statistic), 1e-9)
                        and approx(paired["primary"]["p"], float(r.pvalue), 1e-9)))
         sw = stats.shapiro(dd)
-        checks.append(("paired Shapiro W/p vs scipy.shapiro", approx(paired["diagnostics"][0]["W"], float(sw.statistic), 1e-9)
-                       and approx(paired["diagnostics"][0]["p"], float(sw.pvalue), 1e-9)))
+        # SciPy uses the AS R94 approximation; Royston (1995) differs by ~2e-9 in the tail p
+        checks.append(("paired Shapiro W/p vs scipy.shapiro", approx(paired["diagnostics"][0]["W"], float(sw.statistic), 1e-6)
+                       and approx(paired["diagnostics"][0]["p"], float(sw.pvalue), 1e-6)))
     welch = C.samples.get("welch")
     if welch:
         A = [5.1, 4.8, 5.6, 5.0, 4.9, 5.3, 5.2, 4.7, 5.4, 5.5]
@@ -1112,7 +1375,8 @@ def main():
     fx = fixture_files()
     tests = [test_paired_t, test_paired_row_index, test_paired_wilcoxon, test_paired_degenerate,
              test_independent, test_independent_edges, test_anova, test_anova_edges,
-             test_regression, test_regression_edges, test_sqlite, test_encoding_and_ragged,
+             test_regression, test_regression_edges, test_sqlite,
+             test_plan_assumptions_and_verify, test_encoding_and_ragged,
              test_contract_and_failures, test_routing, test_determinism]
     for fn in tests:
         try:

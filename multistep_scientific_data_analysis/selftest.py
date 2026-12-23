@@ -24,6 +24,12 @@ pipeline.py as a subprocess and checks every claimed path:
       corrupt SQLite, missing data, stub matplotlib, empty SQLite table,
       3-table DB, invalid config, --target edge cases, unsafe contract paths,
       contract collision, argparse rejection
+  D   process ledger (steps.jsonl / .checkpoint.json) in both modes: step
+      input/output SHA-256, command, status, elapsed, before/after shape
+      metrics and raw-data-vs-step diagnosis; --resume reuse and
+      recomputation when input or script version changes; --verify pass,
+      mismatch failure and skipped-on-failure; early partial result.json
+      skeleton; completed + failed steps listed in early-exit result.json
 
 Exit code 0 means every check passed. No file inside this skill directory is
 ever written; all outputs land in a temporary directory.
@@ -831,6 +837,275 @@ def scenario_c(tmp):
   check("C16: invalid --repeat-policy rejected by argparse (exit 2, no result.json)", p.returncode == 2
     and not (d / "out" / "result.json").exists() and "invalid choice" in p.stderr.lower(), (p.returncode, p.stderr[-120:]))
 
+def steps_records(outdir):
+  p = Path(outdir) / "steps.jsonl"
+  if not p.is_file(): return []
+  recs = []
+  for line in p.read_text(encoding="utf-8").splitlines():
+    if line.strip():
+      try: recs.append(json.loads(line))
+      except Exception: pass
+  return recs
+
+def steps_problems(outdir, recs):
+  """Structural + on-disk SHA-256 checks for every steps.jsonl record."""
+  probs = []
+  for r in recs:
+    step = r.get("step")
+    for k in ("step", "mode", "status", "cmd", "input_sha256", "inputs", "outputs", "metrics", "error", "elapsed_sec"):
+      if k not in r: probs.append("%s missing %s" % (step, k))
+    if not (isinstance(r.get("input_sha256"), str) and len(r.get("input_sha256", "")) == 64):
+      probs.append("%s bad input_sha256" % step)
+    if not isinstance(r.get("elapsed_sec"), (int, float)) or r.get("elapsed_sec", -1) < 0:
+      probs.append("%s bad elapsed_sec" % step)
+    if r.get("status") == "ok" and r.get("error") is not None: probs.append("%s ok with error" % step)
+    for io in list(r.get("inputs") or []) + list(r.get("outputs") or []):
+      if not io.get("path") or not (isinstance(io.get("sha256"), str) and len(io.get("sha256", "")) == 64):
+        probs.append("%s bad io entry %r" % (step, io))
+    for o in r.get("outputs") or []:
+      fp = Path(outdir) / str(o.get("path"))
+      if not fp.is_file(): probs.append("%s missing output %s" % (step, o.get("path")))
+      elif sha256_file(fp) != o.get("sha256"): probs.append("%s output sha mismatch %s" % (step, o.get("path")))
+  return probs
+
+def step_by_name(recs, name):
+  return next((r for r in recs if r.get("step") == name), {})
+
+def scenario_d(tmp):
+  # D1: mode A process ledger, before/after diagnosis, resume, verify
+  d = Path(tmp) / "d_a"
+  d.mkdir(parents=True)
+  con = sqlite3.connect(str(d / "measure.db"))
+  con.executescript("CREATE TABLE readings (lot_id TEXT, volt REAL);"
+    "CREATE TABLE lots (lot_id TEXT, group_name TEXT);")
+  reads = [("S-01", 1.0), ("S-02", 1.5), ("S-03", 2.5), ("S-04", 3.0), ("S-05", 3.5),
+    ("S-06", 2.0), ("S-06", 2.4), ("S-04", 3.0), ("S-07", 4.0), ("S-08", None),
+    ("S-09", "N/A"), ("S-10", 5.0), ("S-12", 6.0)]
+  lots = [("S-01", "G1"), ("S-02", "G1"), ("S-03", "G1"), ("S-04", "G2"), ("S-05", "G2"),
+    ("S-06", "G2"), ("S-07", "G3"), ("S-08", "G3"), ("S-09", "G3"), ("S-04", "G2"),
+    ("S-11", "G4"), ("S-12", "G2"), ("S-12", "G5")]
+  con.executemany("INSERT INTO readings VALUES (?,?)", reads)
+  con.executemany("INSERT INTO lots VALUES (?,?)", lots)
+  con.commit(); con.close()
+  (d / "task.md").write_text("对 readings（lot_id, volt，单位 V）与 lots（lot_id, group_name）对齐，"
+    "根据 group_name 分组，统计 volt，换算为 mV。\n", encoding="utf-8")
+  (d / "case.json").write_text('{"case_id": "selftest_d1"}', encoding="utf-8")
+  p = run_pipe(["--case", "case.json", "--out", "out1"], d)
+  r1 = load_json(d / "out1" / "result.json")
+  recs = steps_records(d / "out1")
+  check("D1: steps.jsonl records every stage in order", p.returncode == 0
+    and [x.get("step") for x in recs] == ["dispatch", "load_input", "align_clean", "summary", "chart", "report"]
+    and all(x.get("status") == "ok" for x in recs), [(x.get("step"), x.get("status")) for x in recs])
+  probs = steps_problems(d / "out1", recs)
+  check("D1: every step has input/output SHA-256, command, timing and existing outputs", not probs
+    and all("--case case.json" in x.get("cmd", "") and "--out out1" in x.get("cmd", "")
+      and str(tmp) not in x.get("cmd", "") for x in recs), probs[:4])
+  li, ac, sm = step_by_name(recs, "load_input"), step_by_name(recs, "align_clean"), step_by_name(recs, "summary")
+  ra = (li.get("metrics") or {}).get("diagnosis", {}).get("raw_data_issues") or {}
+  check("D1: load_input records raw-data issues before any rule",
+    (li.get("metrics") or {}).get("diagnosis", {}).get("origin") == "raw_data"
+    and ra.get("main_repeated_measurement_keys") == 1 and ra.get("lookup_key_conflicts") == 1
+    and ra.get("main_exact_duplicate_groups") == 1 and ra.get("missing_value_cells") == 1
+    and ra.get("non_numeric_value_cells") == 1, ra)
+  mb, ma = (ac.get("metrics") or {}).get("before") or {}, (ac.get("metrics") or {}).get("after") or {}
+  check("D1: align_clean before/after rows, cols, unique key, missing + origin",
+    mb.get("rows") == 8 and ma.get("rows") == 6 and mb.get("cols") == 3 and ma.get("cols") == 3
+    and mb.get("unique_key") == 8 and ma.get("unique_key") == 6
+    and mb.get("missing_cells") == 1 and ma.get("missing_cells") == 0
+    and (ac.get("metrics") or {}).get("diagnosis", {}).get("origin") == "step_rules"
+    and (ac.get("metrics") or {}).get("diagnosis", {}).get("rows_removed") == 2, (mb, ma))
+  sb, sa = (sm.get("metrics") or {}).get("before") or {}, (sm.get("metrics") or {}).get("after") or {}
+  check("D1: summary before/after shape (6x3 -> 3x4) and origin step_rules",
+    sb.get("rows") == 6 and sa.get("rows") == 3 and sb.get("cols") == 3 and sa.get("cols") == 4
+    and (sm.get("metrics") or {}).get("diagnosis", {}).get("origin") == "step_rules", (sb, sa))
+  a1 = load_json(d / "out1" / "audit.json")
+  ck = load_json(d / "out1" / ".checkpoint.json") if (d / "out1" / ".checkpoint.json").is_file() else {}
+  check("D1: result/audit expose the step ledger and checkpoint states",
+    r1.get("steps_file") == "steps.jsonl"
+    and [s.get("step") for s in r1.get("steps", [])] == [x.get("step") for x in recs]
+    and [s.get("step") for s in a1.get("step_ledger", [])] == [x.get("step") for x in recs]
+    and ck.get("case_id") == "selftest_d1" and ck.get("script_version") == r1.get("script_version")
+    and [s.get("step") for s in ck.get("steps", [])]
+      == ["load_input", "align_clean", "summary", "chart", "report"],
+    (r1.get("steps_file"), [s.get("step") for s in ck.get("steps", [])]))
+  rep = (d / "out1" / "report.md").read_text(encoding="utf-8")
+  prov = a1.get("provenance") or []
+  step_names = {x.get("step") for x in recs}
+  check("D1: report has step ledger + provenance, every number maps to a real step/table",
+    "## Step ledger (process evidence)" in rep and "## Number provenance" in rep and prov
+    and all(x.get("step") in step_names and x.get("rows") is not None for x in prov)
+    and any(x.get("number") == "mean(G1)" and x.get("step") == "summary" and x.get("rows") == 3 for x in prov), prov[:2])
+  check("D1: no host path in steps.jsonl / run.json / audit.json",
+    str(tmp) not in (d / "out1" / "steps.jsonl").read_text(encoding="utf-8")
+    and str(tmp) not in (d / "out1" / "run.json").read_text(encoding="utf-8")
+    and str(tmp) not in (d / "out1" / "audit.json").read_text(encoding="utf-8"))
+  check("D1: final result replaced the early partial skeleton",
+    "Early partial skeleton" not in " ".join(r1.get("limitations", [])))
+  # --resume: all steps reused, byte-identical artifacts
+  shutil.copytree(str(d / "out1"), str(d / "out2"))
+  p = run_pipe(["--case", "case.json", "--out", "out2", "--resume"], d)
+  run2 = load_json(d / "out2" / "run.json")
+  recs2 = steps_records(d / "out2")
+  check("D1: --resume reuses all completed steps (5 hits, no recompute)", p.returncode == 0
+    and run2.get("resume") is True and run2.get("resume_hits") == 5
+    and [x.get("step") for x in recs2 if x.get("status") == "reused"]
+      == ["load_input", "align_clean", "summary", "chart", "report"],
+    (run2.get("resume_hits"), [(x.get("step"), x.get("status")) for x in recs2]))
+  core = [f for f in ("clean.csv", "summary.csv", "audit.json", "report.md", "result.json",
+    "figure.png", "input_snapshot.sqlite", "sqlite_queries.sql")
+    if f != "figure.png" or (d / "out1" / "figure.png").is_file()]
+  diff = [f for f in core if not (d / "out2" / f).is_file()
+    or (d / "out1" / f).read_bytes() != (d / "out2" / f).read_bytes()]
+  check("D1: resumed run reproduces identical core artifacts", not diff, diff)
+  # checkpoint from another script version is never reused
+  cp = load_json(d / "out2" / ".checkpoint.json")
+  cp["script_version"] = "0.0.0"
+  (d / "out2" / ".checkpoint.json").write_text(json.dumps(cp, ensure_ascii=False), encoding="utf-8")
+  p = run_pipe(["--case", "case.json", "--out", "out2", "--resume"], d)
+  run2b, recs2b = load_json(d / "out2" / "run.json"), steps_records(d / "out2")
+  check("D1: checkpoint from another script version is never reused", p.returncode == 0
+    and run2b.get("resume_hits") == 0 and all(x.get("status") == "ok" for x in recs2b),
+    (run2b.get("resume_hits"), [(x.get("step"), x.get("status")) for x in recs2b]))
+  # --verify pass
+  p = run_pipe(["--case", "case.json", "--out", "out1", "--verify"], d)
+  rv = load_json(d / "out1" / "result.json")
+  vv = load_json(d / "out1" / "verify.json") if (d / "out1" / "verify.json").is_file() else {}
+  checked_paths = [c.get("path") for c in vv.get("checked", [])]
+  check("D1: --verify replays the chain and passes on reproducible artifacts", p.returncode == 0
+    and vv.get("status") == "pass" and vv.get("mismatches") == [] and vv.get("steps_match") is True
+    and (rv.get("verify") or {}).get("status") == "pass"
+    and all(x in checked_paths for x in ("clean.csv", "summary.csv", "audit.json",
+      "report.md", "result.json (verify/steps stripped)"))
+    and any(str(c).startswith("steps.jsonl") for c in checked_paths),
+    (p.returncode, vv.get("status"), vv.get("mismatches"), checked_paths))
+  # --verify mismatch: a stale delivered artifact not reproduced by the replay
+  shutil.copytree(str(d / "out1"), str(d / "out5"))
+  (d / "out5" / "config_template.json").write_text('{"stale": true}\n', encoding="utf-8")
+  p = run_pipe(["--case", "case.json", "--out", "out5", "--verify"], d)
+  rf = load_json(d / "out5" / "result.json")
+  vf = load_json(d / "out5" / "verify.json") if (d / "out5" / "verify.json").is_file() else {}
+  check("D1: --verify mismatch rewrites result as failed (stage=verify) and exits 1", p.returncode == 1
+    and rf.get("status") == "failed" and rf.get("stage") == "verify"
+    and "config_template.json" in (vf.get("mismatches") or [])
+    and (rf.get("verify") or {}).get("status") == "fail"
+    and any("verify replay mismatch" in e for e in rf.get("errors", [])),
+    (p.returncode, rf.get("status"), rf.get("stage"), vf.get("mismatches")))
+  # --resume after the input hash changes: step + downstream recompute
+  con = sqlite3.connect(str(d / "measure.db"))
+  con.execute("UPDATE readings SET volt = volt + 1.0 WHERE lot_id = 'S-01'")
+  con.commit(); con.close()
+  p = run_pipe(["--case", "case.json", "--out", "out2", "--resume"], d)
+  run2c, recs2c = load_json(d / "out2" / "run.json"), steps_records(d / "out2")
+  summ = csv_rows(d / "out2" / "summary.csv")
+  rows = {x[0]: x for x in summ[1:]}
+  check("D1: --resume recomputes downstream when the input hash changes", p.returncode == 0
+    and run2c.get("resume_hits") == 0
+    and all(x.get("status") == "ok" and x.get("reused") is False for x in recs2c)
+    and rows.get("G1") is not None and close(rows["G1"][2], 2000.0, 1e-9),
+    (run2c.get("resume_hits"), summ[:3]))
+  # D2: mode B ledger, resume, verify
+  d = Path(tmp) / "d_b"
+  d.mkdir(parents=True)
+  lines = ["reactor,run_id,yield_g,temperature",
+    "R1,A1,71.2,23.1", "R1,A2,73.5,23.4", "R2,A3,68.0,25.0", "R2,A4,66.4,25.2",
+    "R2,A5,69.1,25.6", "R3,A6,74.0,27.1", "R3,A7,75.5,27.3", "R1,A2,73.5,23.4",
+    "R3,A8,,27.5", "R3,A9,abc,27.6"]
+  (d / "data.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+  (d / "task.md").write_text("按 reactor 分组，统计 yield_g 的均值并出图。\n", encoding="utf-8")
+  (d / "case.json").write_text('{"case_id": "selftest_d2"}', encoding="utf-8")
+  p = run_pipe(["--case", "case.json", "--out", "out1"], d)
+  recs = steps_records(d / "out1")
+  check("D2: mode B steps.jsonl covers the whole single-table chain", p.returncode == 0
+    and [x.get("step") for x in recs] == ["dispatch", "load_input", "clean", "statistics", "chart", "report"]
+    and all(x.get("status") == "ok" for x in recs), [(x.get("step"), x.get("status")) for x in recs])
+  probs = steps_problems(d / "out1", recs)
+  check("D2: mode B step records carry SHA-256, outputs and metrics", not probs, probs[:4])
+  li, cl, stt = step_by_name(recs, "load_input"), step_by_name(recs, "clean"), step_by_name(recs, "statistics")
+  lb, la = (li.get("metrics") or {}).get("before") or {}, (li.get("metrics") or {}).get("after") or {}
+  ci = (li.get("metrics") or {}).get("diagnosis", {}).get("raw_data_issues") or {}
+  check("D2: load_input distinguishes raw-data issues (duplicate row, missing cell)",
+    lb.get("rows") == 10 and la.get("rows") == 9 and ci.get("duplicate_rows") == 1
+    and ci.get("duplicate_row_indices") == [8] and ci.get("missing_cells") == 1
+    and (li.get("metrics") or {}).get("diagnosis", {}).get("origin") == "step_rules", (lb, la, ci))
+  cb, ca = (cl.get("metrics") or {}).get("before") or {}, (cl.get("metrics") or {}).get("after") or {}
+  check("D2: clean records before/after rows, cols, key, missing (rows unchanged, missing kept)",
+    cb.get("rows") == 9 and ca.get("rows") == 9 and cb.get("cols") == 4 and ca.get("cols") == 4
+    and ca.get("missing_cells") == 1 and ca.get("unique_key") == 3
+    and (cl.get("metrics") or {}).get("diagnosis", {}).get("origin") == "none", (cb, ca))
+  sb, sa = (stt.get("metrics") or {}).get("before") or {}, (stt.get("metrics") or {}).get("after") or {}
+  check("D2: statistics before/after shape (9x4 -> 3x8) and origin step_rules",
+    sb.get("rows") == 9 and sa.get("rows") == 3 and sb.get("cols") == 4 and sa.get("cols") == 8
+    and (stt.get("metrics") or {}).get("diagnosis", {}).get("origin") == "step_rules", (sb, sa))
+  a1 = load_json(d / "out1" / "audit.json")
+  names = {x.get("step") for x in recs}
+  prov = a1.get("provenance") or []
+  check("D2: provenance maps report numbers to clean.csv/statistics rows", bool(prov)
+    and all(x.get("step") in names for x in prov)
+    and any(x.get("number") == "mean(R1)" and x.get("step") == "statistics" and x.get("rows") == 2 for x in prov), prov[:2])
+  check("D2: no host path in steps.jsonl", str(tmp) not in (d / "out1" / "steps.jsonl").read_text(encoding="utf-8"))
+  shutil.copytree(str(d / "out1"), str(d / "out2"))
+  p = run_pipe(["--case", "case.json", "--out", "out2", "--resume"], d)
+  run2 = load_json(d / "out2" / "run.json")
+  check("D2: mode B --resume reuses all steps", p.returncode == 0 and run2.get("resume_hits") == 5, run2.get("resume_hits"))
+  p = run_pipe(["--case", "case.json", "--out", "out2", "--verify"], d)
+  vv = load_json(d / "out2" / "verify.json") if (d / "out2" / "verify.json").is_file() else {}
+  check("D2: mode B --verify replays and passes", p.returncode == 0 and vv.get("status") == "pass"
+    and vv.get("steps_match") is True, (p.returncode, vv.get("status"), vv.get("mismatches")))
+  # D3: early partial result.json skeleton, caught by stopping the run mid-analysis
+  d = Path(tmp) / "d_skel"
+  d.mkdir(parents=True)
+  rows = ["g,v"] + ["G%d,%.1f" % (i % 5, (i % 97) / 10.0) for i in range(80000)]
+  (d / "data.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+  (d / "case.json").write_text(json.dumps(
+    {"case_id": "selftest_skel", "output_contract": {"clean_table": "cleaned/x.csv", "unknown_key": "y.csv"}},
+    ensure_ascii=False), encoding="utf-8")
+  env = dict(os.environ)
+  env["PYTHONDONTWRITEBYTECODE"] = "1"
+  proc = subprocess.Popen([sys.executable, "-B", str(PIPELINE), "--case", "case.json", "--out", "out"],
+    cwd=str(d), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True, env=env)
+  deadline, skel = time.time() + 20, None
+  while time.time() < deadline:
+    f = d / "out" / "result.json"
+    if f.is_file():
+      try:
+        skel = json.loads(f.read_text(encoding="utf-8"))
+        break
+      except Exception:
+        pass
+    if proc.poll() is not None:
+      break
+    time.sleep(0.005)
+  alive = proc.poll() is None
+  if alive: proc.kill()
+  proc.wait(timeout=20)
+  check("D3: early partial result.json skeleton exists before analysis finishes",
+    skel is not None and alive and skel.get("status") == "partial" and skel.get("steps") == []
+    and skel.get("steps_file") == "steps.jsonl"
+    and any("Early partial skeleton" in x for x in skel.get("limitations", []))
+    and all(skel.get(k) is None for k in ("cleaned", "summary", "report", "chart"))
+    and skel.get("clean_table") is None and skel.get("unknown_key") is None,
+    (alive, skel and skel.get("status"), skel and skel.get("limitations")))
+  # D4: early needs_config exit still records completed + failed steps and skips verify
+  d = Path(tmp) / "d_err"
+  d.mkdir(parents=True)
+  con = sqlite3.connect(str(d / "three.db"))
+  con.executescript("CREATE TABLE a (x TEXT); CREATE TABLE b (y TEXT); CREATE TABLE c (z TEXT);")
+  con.commit(); con.close()
+  (d / "case.json").write_text('{"case_id": "selftest_d_err"}', encoding="utf-8")
+  p = run_pipe(["--case", "case.json", "--out", "out", "--verify"], d)
+  r = load_json(d / "out" / "result.json") if (d / "out" / "result.json").is_file() else {}
+  vj = load_json(d / "out" / "verify.json") if (d / "out" / "verify.json").is_file() else {}
+  recs = steps_records(d / "out")
+  failed = [x for x in recs if x.get("status") in ("failed", "needs_config")]
+  check("D4: early needs_config exit lists completed + failed steps and skips verify", p.returncode == 2
+    and r.get("status") == "needs_config" and [x.get("step") for x in recs][:1] == ["dispatch"]
+    and len(failed) == 1 and "3 tables" in (failed[0].get("error") or "")
+    and r.get("failed_step") == failed[0].get("step")
+    and any(s.get("step") == "dispatch" and s.get("status") == "ok" for s in r.get("steps", []))
+    and vj.get("status") == "skipped" and (r.get("verify") or {}).get("status") == "skipped"
+    and "Traceback" not in p.stderr,
+    (p.returncode, r.get("status"), recs, vj.get("status")))
+
 def main():
   if not PIPELINE.is_file():
     print("pipeline.py not found next to selftest.py", file=sys.stderr)
@@ -848,6 +1123,7 @@ def main():
     scenario_b4(tmp)
     scenario_b5(tmp)
     scenario_c(tmp)
+    scenario_d(tmp)
   finally:
     shutil.rmtree(tmp, ignore_errors=True)
   after = dir_sha256(HERE)

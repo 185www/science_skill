@@ -19,7 +19,9 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
+import tempfile
 import time
 
 sys.dont_write_bytecode = True
@@ -28,6 +30,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+SKILL_VERSION = 'R8-2026-12-23'
+SCHEMA_VERSION = 2
 REQUIRED_DEPENDENCIES = (('pymupdf', 'PyMuPDF', 'pymupdf>=1.24'),
                           ('pptx', 'python-pptx', 'python-pptx>=1.0'),
                           ('PIL', 'Pillow', 'Pillow>=10'),
@@ -37,12 +41,38 @@ SECS_RE = re.compile(r'Talk \((\d+) s\)|讲解（(\d+) 秒）')
 NO_SIG_RE = r'do\s+not\s+infer\s+significan|no\s+significance|不声称统计显著性'
 
 
+class ContractError(ValueError):
+    """An output_contract field declared required cannot be mapped (exit 2)."""
+
+    def __init__(self, message, code='UNMAPPED_CONTRACT_FIELD', fields=None):
+        super().__init__(message)
+        self.code = code
+        self.fields = list(fields or [])
+
+
+def early_partial_payload(case_id):
+    """Skeleton written before extraction starts.  If the process dies mid-run
+    the output directory still carries an honest partial result.json instead of
+    nothing; the real result overwrites it when the run finishes."""
+    return {'case_id': case_id, 'status': 'partial', 'stage': 'started',
+            'editable_source': '', 'editable_source_sha256': '', 'export_artifact': '',
+            'content_map': [], 'compliance_checks': {}, 'exceptions': [], 'notices': [],
+            'limitations': ['Run in progress: this is an early partial skeleton written before '
+                            'the source PDF was read.'],
+            'uncertainty': {'evidence_scope': 'no source page has been read yet'},
+            'changes': [], 'runtime': {'python': sys.version.split()[0], 'time': _now_iso()}}
+
+
 def _now_iso():
     return time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime())
 
 
 def normq(s):
     return re.sub(r'\s+', ' ', s or '').strip()
+
+
+def dumps_short(obj, limit=400):
+    return json.dumps(obj, ensure_ascii=False)[:limit]
 
 
 def _notes_seconds(nt):
@@ -88,7 +118,8 @@ def case_id_from_args(a):
 
 def dependency_failure_result(case_id, missing):
     names = ', '.join(m['package'] for m in missing)
-    return {'case_id': case_id, 'status': 'failed', 'error': 'MISSING_DEPENDENCY: ' + names,
+    return {'case_id': case_id, 'status': 'failed', 'stage': 'dependency',
+            'error': 'MISSING_DEPENDENCY: ' + names,
             'editable_source': '', 'editable_source_sha256': '', 'export_artifact': '',
             'content_map': [], 'compliance_checks': {},
             'exceptions': [{'code': 'MISSING_DEPENDENCY', 'detail': 'missing required package(s): %s. '
@@ -102,12 +133,12 @@ def dependency_failure_result(case_id, missing):
             'runtime': {'python': sys.version.split()[0], 'time': _now_iso()}}
 
 
-def _failure_result(a, e):
-    return {'case_id': case_id_from_args(a), 'status': 'failed',
+def _failure_result(a, e, stage='failed', code='RUN_FAILED'):
+    return {'case_id': case_id_from_args(a), 'status': 'failed', 'stage': stage,
             'error': '%s: %s' % (type(e).__name__, e),
             'editable_source': '', 'editable_source_sha256': '', 'export_artifact': '',
             'content_map': [], 'notices': [],
-            'compliance_checks': {}, 'exceptions': [{'code': 'RUN_FAILED', 'detail': str(e)}],
+            'compliance_checks': {}, 'exceptions': [{'code': code, 'detail': str(e)}],
             'limitations': ['Run failed before a deck could be produced; see exceptions.'],
             'uncertainty': {'evidence_scope': 'run failed before any deck was written'},
             'changes': [], 'runtime': {'python': sys.version.split()[0], 'time': _now_iso()}}
@@ -153,24 +184,34 @@ FILENAME_RE = r'[\w.\-()\u4e00-\u9fff/ ]+\.\w{2,5}'
 
 
 def _normalize_spec(v):
-    """str -> filename (with ext) / alias / description; dict -> path/literal."""
+    """str -> filename (with ext) / alias / description; dict -> path/literal.
+    A dict entry may carry "required": true - an unmappable required field is
+    an input error (exit 2), never silently left empty."""
+    required = bool(isinstance(v, dict) and v.get('required'))
     if isinstance(v, (bool, int, float)):
-        return {'literal': v}
-    if isinstance(v, str):
+        spec = {'literal': v}
+    elif isinstance(v, str):
         s = v.strip()
         if re.fullmatch(FILENAME_RE, s):
-            return {'filename': s, 'ext': s.rsplit('.', 1)[-1].lower()}
-        return {'alias': s.lower()} if s.lower() in LOGICAL_FIELDS else {'description': s}
-    if isinstance(v, dict):
+            spec = {'filename': s, 'ext': s.rsplit('.', 1)[-1].lower()}
+        else:
+            spec = {'alias': s.lower()} if s.lower() in LOGICAL_FIELDS else {'description': s}
+    elif isinstance(v, dict):
         t = str(v.get('type', '')).lower()
         val = v.get('value', v.get('path', v.get('name')))
         if t == 'path' and isinstance(val, str):
             val = val.strip()
-            return {'filename': val, 'ext': val.rsplit('.', 1)[-1].lower()}
-        if t in ('string', 'text', 'number', 'bool', 'int', 'float'):
-            return {'literal': val}
-        return _normalize_spec(val) if isinstance(val, str) else {}
-    return {}
+            spec = {'filename': val, 'ext': val.rsplit('.', 1)[-1].lower()}
+        elif t in ('string', 'text', 'number', 'bool', 'int', 'float'):
+            spec = {'literal': val}
+        else:
+            spec = _normalize_spec(val) if isinstance(val, str) else {}
+    else:
+        spec = {}
+    if required:
+        spec = dict(spec)
+        spec['required'] = True
+    return spec
 
 
 def parse_output_contract(workorder):
@@ -212,11 +253,48 @@ def contract_filename_by_ext(contract, ext, default):
                  if spec.get('ext') == ext), default)
 
 
-CORE_RESULT_FIELDS = {'case_id', 'status', 'editable_source', 'editable_source_sha256',
+CORE_RESULT_FIELDS = {'case_id', 'status', 'stage', 'editable_source', 'editable_source_sha256',
                       'export_artifact', 'content_map', 'compliance_checks', 'exceptions',
                       'notices', 'dropped_items', 'limitations', 'uncertainty', 'changes',
                       'table_pairing_diagnostics', 'template', 'source_pdf', 'runtime',
-                      'elapsed_seconds'}
+                      'elapsed_seconds', 'evidence_map', 'evidence_map_summary', 'deck_check',
+                      'ooxml_check', 'contract_report', 'version_record', 'verify',
+                      'split_events'}
+
+
+def validate_contract_required(contract, workorder=None):
+    """Required contract fields must map to something concrete.  A required
+    field without a filename/literal/known alias (or listed in
+    workorder.output_contract_required but absent from the contract) raises
+    ContractError -> exit 2, with the field names in the message."""
+    required = set()
+    for k, spec in (contract or {}).items():
+        if isinstance(spec, dict) and spec.get('required'):
+            required.add(k)
+    listed = (workorder or {}).get('output_contract_required')
+    if isinstance(listed, str):
+        listed = [listed]
+    for k in (listed or []):
+        if isinstance(k, str) and k.strip():
+            required.add(k.strip())
+    bad = []
+    for k in sorted(required):
+        if k in CORE_RESULT_FIELDS:
+            continue
+        spec = (contract or {}).get(k)
+        if not isinstance(spec, dict) or not spec:
+            bad.append(k)
+            continue
+        if 'literal' in spec or spec.get('filename'):
+            continue
+        alias = spec.get('alias') or (k.lower() if k.lower() in LOGICAL_FIELDS else '')
+        if alias in LOGICAL_FIELDS or k in CORE_RESULT_FIELDS:
+            continue
+        bad.append(k)
+    if bad:
+        raise ContractError('required output_contract field(s) could not be mapped to a '
+                            'produced artifact: %s' % ', '.join(bad), fields=bad)
+    return sorted(required)
 
 
 def apply_contract(result, contract, case_id, deck_name, note_unfilled=True):
@@ -224,38 +302,58 @@ def apply_contract(result, contract, case_id, deck_name, note_unfilled=True):
     Core result keys keep their computed values.  Artifact path fields follow
     what was actually produced: `deck_name` is '' on a failed run, so a failed
     result never claims a deck that was not written."""
-    unfilled = []
+    unfilled, filled, mapped_via = [], [], {}
     for k, spec in (contract or {}).items():
         if k in CORE_RESULT_FIELDS:
             continue
         if 'literal' in spec:
             result[k] = spec['literal']
+            filled.append(k)
+            mapped_via[k] = 'literal'
             continue
         if spec.get('filename'):
             ext = spec.get('ext')
             result[k] = deck_name if ext == 'pptx' else (
                 'result.json' if ext == 'json' else result.get('export_artifact', ''))
+            filled.append(k)
+            mapped_via[k] = 'filename:' + str(ext)
             continue
         kl = spec.get('alias') or (k.lower() if k.lower() in LOGICAL_FIELDS else '')
         if kl in DECK_SYNONYMS:
             result[k] = deck_name
+            filled.append(k)
+            mapped_via[k] = 'alias:deck'
         elif kl in PDF_SYNONYMS:
             result[k] = result.get('export_artifact', '')
+            filled.append(k)
+            mapped_via[k] = 'alias:pdf'
         elif kl in RESULT_SYNONYMS:
             result[k] = 'result.json'
+            filled.append(k)
+            mapped_via[k] = 'alias:result'
         elif kl in MAP_SYNONYMS:
             result[k] = result.get('content_map')
+            filled.append(k)
+            mapped_via[k] = 'alias:evidence_map'
         elif kl in STATUS_SYNONYMS:
             result[k] = result.get('status')
+            filled.append(k)
+            mapped_via[k] = 'alias:status'
         elif kl in CASE_SYNONYMS:
             result[k] = case_id
+            filled.append(k)
+            mapped_via[k] = 'alias:case_id'
         elif kl and kl in result:
             result[k] = result[kl]
+            filled.append(k)
+            mapped_via[k] = 'alias:result_key'
         else:
             cand = re.sub(r'[^a-z0-9]', '', k.lower())
             hit = next((rk for rk in result if re.sub(r'[^a-z0-9]', '', rk.lower()) == cand), None)
             if hit is not None:
                 result[k] = result[hit]
+                filled.append(k)
+                mapped_via[k] = 'alias:normalized:' + hit
             else:
                 result[k] = ''
                 unfilled.append(k)
@@ -263,6 +361,15 @@ def apply_contract(result, contract, case_id, deck_name, note_unfilled=True):
         result.setdefault('limitations', []).append(
             'output_contract field(s) %s could not be mapped to a produced artifact; they are '
             'reported empty rather than invented.' % ', '.join(unfilled))
+    result['contract_report'] = {
+        'fields': sorted((contract or {}).keys()),
+        'filled': sorted(filled),
+        'unfilled': sorted(unfilled),
+        'required_unmapped': [],
+        'mapped_via': mapped_via,
+        'aliases': {'deck': sorted(DECK_SYNONYMS), 'pdf': sorted(PDF_SYNONYMS),
+                    'evidence_map': sorted(MAP_SYNONYMS)}}
+    return result['contract_report']
 
 
 # --------------------------------------------------------------------------- planning
@@ -447,7 +554,9 @@ def make_content_map(plan, secs, slides_info, pdf, claims, workorder=None, lang=
             else:
                 claim_text = short_title(q, 120) or claim_title(x, lang)
             rec = {'claim': claim_text, 'source_page': cited, 'quote': q,
-                   'quote_on_cited_page': ok, 'supplementary': bool(x.get('supplementary'))}
+                   'verbatim_quote': q, 'quote_on_cited_page': ok,
+                   'status': 'verified' if ok else 'unverified',
+                   'supplementary': bool(x.get('supplementary'))}
             if not ok and q:
                 other = pdf.find_quote(q)
                 if other and other != cited:
@@ -465,6 +574,7 @@ def make_content_map(plan, secs, slides_info, pdf, claims, workorder=None, lang=
             entry['claims'].append(rec)
             if q and cited:
                 src = {'file': pdf_file, 'page': cited, 'quote': q, 'claim': rec['claim'],
+                       'verbatim_quote': q, 'status': 'verified' if ok else 'unverified',
                        'kind': x.get('kind', ''), 'label': x.get('label', ''),
                        'quote_on_cited_page': ok, 'supplementary': rec['supplementary'],
                        'rows': x.get('rows', []), 'rows_verified': rec.get('rows_verified', [])}
@@ -494,6 +604,15 @@ def make_content_map(plan, secs, slides_info, pdf, claims, workorder=None, lang=
                            'sources_present': bool(entry['sources']),
                            'notes_present': bool(info.get('notes', '').strip()),
                            'seconds_match_notes': _notes_seconds(info.get('notes', '')) == sec}
+        entry['fit_action'] = info.get('fit_action', 'fits')
+        entry['fit'] = {'fit_action': entry['fit_action'],
+                        'font_pt': info.get('font_pt'),
+                        'estimated_lines': info.get('estimated_lines'),
+                        'fit_overflow': bool(info.get('fit_overflow')),
+                        'max_pt': info.get('fit_max_pt'),
+                        'min_pt': info.get('fit_min_pt', 12)}
+        if info.get('table_fit'):
+            entry['table_fit'] = info['table_fit']
         if is_table:
             entry['checks'].update({'native_table': True, 'table_cells_verified': all(
                 v for c in entry['claims'] for v in (c.get('rows_verified') or [True]))})
@@ -609,6 +728,75 @@ def _resolve_template(a, wo):
     return template_path
 
 
+def build_evidence_map(content_map):
+    """Flatten every page-level claim into one evidence record: cited PDF page,
+    verbatim quote, figure/table label and the page-local verification result.
+    `unverified` is explicit - a claim is never silently upgraded."""
+    entries = []
+    for m in content_map or []:
+        for c in m.get('claims', []) or []:
+            ok = bool(c.get('quote_on_cited_page'))
+            entries.append({
+                'slide': m.get('slide'),
+                'role': m.get('role', ''),
+                'point': c.get('claim', ''),
+                'source_page': c.get('source_page'),
+                'quote': c.get('quote', ''),
+                'verbatim_quote': c.get('quote', ''),
+                'figure_or_table': c.get('figure_number') or m.get('table_label') or '',
+                'quote_on_cited_page': ok,
+                'status': 'verified' if ok else 'unverified',
+                'found_on_page': c.get('found_on_page')})
+    verified = sum(1 for e in entries if e['quote_on_cited_page'])
+    return {
+        'schema': 'evidence_map/1',
+        'policy': 'Every point carries its cited PDF page and a verbatim quote. '
+                  'quote_on_cited_page is a page-local string match; it verifies presence, '
+                  'not semantic completeness, and a mismatch is marked unverified.',
+        'entries': entries,
+        'summary': {'points': len(entries), 'verified': verified,
+                    'unverified': len(entries) - verified,
+                    'all_verified': bool(entries) and verified == len(entries)}}
+
+
+def replay_compare(a, b):
+    """Compare two result.json dicts from the same inputs, ignoring only timing
+    (elapsed_seconds, runtime, verify).  Returns a machine-readable report."""
+    ignore = {'elapsed_seconds', 'runtime', 'verify'}
+    keys = sorted((set(a or {}) | set(b or {})) - ignore)
+    mismatches = [k for k in keys if (a or {}).get(k) != (b or {}).get(k)]
+    return {'ok': not mismatches, 'mismatches': mismatches, 'checked': keys,
+            'original_sha256': (a or {}).get('editable_source_sha256', ''),
+            'replay_sha256': (b or {}).get('editable_source_sha256', ''),
+            'compared': 'editable_source_sha256, content_map, evidence_map, deck_check, '
+                        'ooxml_check, compliance_checks, contract fields and every other '
+                        'deterministic top-level key; timing keys are excluded'}
+
+
+def build_version_record(pdf_path, template_path, workorder_path, deck_hash):
+    scripts = {}
+    for fn in ('paper_ppt.py', 'pdf_extract.py', 'deck_build.py', 'deck_check.py',
+               'render.py', 'deck_to_json.py'):
+        p = os.path.join(HERE, fn)
+        if os.path.exists(p):
+            scripts[fn] = sha256_file(p)
+
+    def finfo(path):
+        return {'path': os.path.basename(path), 'sha256': sha256_file(path)} \
+            if path and os.path.exists(path) else {'path': '', 'sha256': ''}
+    return {
+        'schema': 'version_record/1',
+        'skill_version': SKILL_VERSION,
+        'schema_version': SCHEMA_VERSION,
+        'scripts_sha256': scripts,
+        'inputs': {'pdf': finfo(pdf_path), 'template': finfo(template_path),
+                   'workorder': finfo(workorder_path)},
+        'deck_sha256': deck_hash,
+        'change_log': 'R8: action-title/ghost-deck check, OOXML structure check, evidence_map, '
+                      'fit_action overflow report, --verify replay, required contract fields, '
+                      'early partial result, version record.'}
+
+
 def run(args):
     import deck_build
     import pdf_extract
@@ -617,10 +805,18 @@ def run(args):
     os.makedirs(args.outdir, exist_ok=True)
     os.makedirs(args.workdir, exist_ok=True)
     case_id = case_id_from_args(args)
+    # save an honest partial skeleton first: a crash mid-run still leaves a
+    # readable result.json instead of an empty output directory
+    try:
+        with open(os.path.join(args.outdir, 'result.json'), 'w', encoding='utf-8') as f:
+            json.dump(early_partial_payload(case_id), f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
     wo = load_workorder(args.workorder)
+    contract = parse_output_contract(wo)
+    validate_contract_required(contract, wo)
     pdf = pdf_extract.PDFDoc(args.pdf)
     template_path = _resolve_template(args, wo)
-    contract = parse_output_contract(wo)
     deck_name = contract_filename(contract, DECK_SYNONYMS, 'presentation.pptx')
     pdf_name = contract_filename(contract, PDF_SYNONYMS, 'presentation.pdf') \
         if contract_filename(contract, PDF_SYNONYMS, '') else \
@@ -628,19 +824,34 @@ def run(args):
     tpl = deck_build.TemplateInfo(template_path)
     out_pptx = os.path.join(args.outdir, deck_name)
     exceptions, notices, dropped_records, lang, title_front = [], [], [], 'en', None
+    ooxml_rep, split_events = None, []
     if args.plan:
         with open(args.plan, 'r', encoding='utf-8') as f:
             plan_json = json.load(f)
         if not isinstance(plan_json, dict) or not isinstance(plan_json.get('slides'), list):
             raise ValueError('plan.json must be an object with a "slides" list; no deck was built')
-        claims = _plan_claims(plan_json)
         lang = deck_build.language_of(wo, plan_json)
+        # overflow policy: shrink to the readable floor first, then split into
+        # continuation pages only when the workorder slide budget has a free slot
+        n_budget = int(wo.get('slide_count', 0) or 0)
+        if n_budget > len(plan_json['slides']):
+            try:
+                box = deck_build.plan_text_box(tpl)
+                split = deck_build.split_overflow_specs(plan_json, box['w'], box['h'],
+                                                        n_budget, lang)
+                plan_json = split['plan']
+                split_events = split['events']
+            except Exception as e:
+                notices.append({'code': 'FIT_SPLIT_SKIPPED',
+                                'detail': 'overflow split could not be evaluated: %s' % e})
+        claims = _plan_claims(plan_json)
         plan = [(('result_table' if sp.get('table') else
                   ('figure' if sp.get('figure_crop') else ('opening' if i == 0 else 'findings'))), [c])
                 for i, (sp, c) in enumerate(zip(plan_json['slides'], claims))]
         if plan and plan[-1][0] == 'findings':
             plan[-1] = ('closing', plan[-1][1])
-        secs, slides_info, fig_errors = deck_build.build_deck_from_plan(plan_json, wo, tpl, out_pptx, pdf)
+        secs, slides_info, fig_errors, ooxml_rep = deck_build.build_deck_from_plan(
+            plan_json, wo, tpl, out_pptx, pdf)
         content_map = make_content_map(plan, secs, slides_info, pdf, claims, wo, lang)
         exceptions += [{'code': 'FIGURE_CROP_FAILED', 'detail': 'slide %s: %s' % (e['slide'], e['error'])}
                        for e in fig_errors]
@@ -655,8 +866,8 @@ def run(args):
         claims = pdf_extract.build_claims(pdf)
         lang = deck_build.language_of(wo)
         plan, dropped = plan_slides(claims, wo)
-        secs, slides_info = deck_build.build_deck(plan, claims, wo, tpl, out_pptx, pdf,
-                                                  title_front, lang)
+        secs, slides_info, ooxml_rep = deck_build.build_deck(plan, claims, wo, tpl, out_pptx, pdf,
+                                                            title_front, lang)
         content_map = make_content_map(plan, secs, slides_info, pdf, claims, wo, lang)
         exceptions += [{'code': 'TABLE_PAIR_FAILED', 'detail': '%s (p%s): %d line(s) could not be '
                         'paired into rows: %s' % (c.get('label'), c.get('caption_page'),
@@ -690,8 +901,55 @@ def run(args):
                         'detail': 'p%s: PyMuPDF find_tables() backend failed (%s); fell back to '
                                   'value-first line pairing (pair_rows); rows are still verified '
                                   'verbatim.' % (ev.get('page'), ev.get('error'))})
+    if ooxml_rep is None:
+        ooxml_rep = deck_build.validate_ooxml(out_pptx)
+    if not ooxml_rep.get('ok'):
+        exceptions.append({'code': 'OOXML_INVALID', 'detail': 'OOXML structure check failed: %s'
+                           % (ooxml_rep.get('errors') or [])[:5]})
+    overflow_slides = [m['slide'] for m in content_map
+                       if (m.get('fit') or {}).get('fit_overflow')]
+    if overflow_slides:
+        exceptions.append({'code': 'TEXT_OVERFLOW_AT_MIN_PT',
+                           'detail': 'slide(s) %s still overflow their box at the readable floor '
+                                     '(12 pt); shorten or split the text' % overflow_slides})
+    if split_events:
+        done_splits = [e for e in split_events if e.get('split_into', 1) > 1]
+        if done_splits:
+            notices.append({'code': 'SLIDE_SPLIT_FOR_FIT',
+                            'detail': 'overflowing text slide(s) split into continuation pages: %s'
+                                      % dumps_short(done_splits)})
     rep = verify_deck(out_pptx, wo)
     _common_checks(rep, wo, content_map, pdf, rep['texts'], exceptions, notices)
+    try:
+        import deck_check
+        deck_rep = deck_check.ghost_deck(
+            [{'slide': m['slide'], 'title': m.get('title', ''), 'role': m.get('role', '')}
+             for m in content_map], lang)
+    except Exception as e:
+        deck_rep = {'schema': 'deck_check/1', 'story_ok': False, 'strict_ok': False,
+                    'n_slides': len(content_map), 'topic_titles': [], 'weak_titles': [],
+                    'error': '%s: %s' % (type(e).__name__, e)}
+    if deck_rep.get('topic_titles'):
+        notices.append({'code': 'TOPIC_TITLE',
+                        'detail': 'topic-only slide title(s) (not a claim): %s'
+                                  % dumps_short(deck_rep['topic_titles'])})
+    if deck_rep.get('weak_titles'):
+        notices.append({'code': 'TOPIC_PREFIXED_TITLE',
+                        'detail': 'topic-prefixed slide title(s) with no claim: %s'
+                                  % dumps_short(deck_rep['weak_titles'])})
+    if deck_rep.get('empty_titles'):
+        notices.append({'code': 'TITLE_MISSING',
+                        'detail': 'slide(s) with an empty title: %s'
+                                  % deck_rep['empty_titles']})
+    if getattr(args, 'strict_titles', False) and not deck_rep.get('strict_ok'):
+        exceptions.append({'code': 'TITLE_NOT_ACTION',
+                           'detail': '--strict-titles: every content title must be a claim '
+                                     'sentence or an evidence label with its caption; topic/weak/'
+                                     'empty titles: %s' % dumps_short(
+                                         (deck_rep.get('topic_titles') or []) +
+                                         (deck_rep.get('weak_titles') or []) +
+                                         [{'slide': s, 'title': ''}
+                                          for s in (deck_rep.get('empty_titles') or [])])})
     done_status = completion_word(wo)
     tpl_identical, tpl_diffs, tpl_added = template_parts_identity(template_path, out_pptx)
     if not tpl_identical:
@@ -715,11 +973,19 @@ def run(args):
                                                     ' / '.join(tm.get('table_header', []))))
     n_claims = sum(len(m['claims']) for m in content_map)
     deck_hash = deck_build.deck_content_sha256(out_pptx)
+    ev_map = build_evidence_map(content_map)
+    fit_actions = [{'slide': m['slide'], 'role': m.get('role'), 'fit_action': m.get('fit_action'),
+                    'font_pt': (m.get('fit') or {}).get('font_pt'),
+                    'estimated_lines': (m.get('fit') or {}).get('estimated_lines')}
+                   for m in content_map]
     result = {
-        'case_id': case_id, 'status': status, 'editable_source': deck_name,
+        'case_id': case_id, 'status': status, 'stage': 'complete',
+        'editable_source': deck_name,
         'editable_source_sha256': deck_hash,
         'export_artifact': '', 'content_map': content_map, 'exceptions': exceptions,
         'notices': notices, 'dropped_items': dropped_records, 'limitations': top_limits,
+        'evidence_map': ev_map['entries'], 'evidence_map_summary': ev_map['summary'],
+        'deck_check': deck_rep, 'ooxml_check': ooxml_rep, 'split_events': split_events,
         'compliance_checks': {
             'slide_count': rep['n_slides'], 'slide_count_ok': rep['slide_count_ok'],
             'notes_on_all_slides': rep['notes_ok'], 'native_tables': rep['tables'],
@@ -729,7 +995,16 @@ def run(args):
             'seconds_budget': wo.get('total_seconds'), 'layouts_used': rep['layouts'],
             'template_parts_identical': tpl_identical, 'template_parts_diff': tpl_diffs,
             'template_added_parts': tpl_added, 'language': lang, 'status_token': done_status,
-            'generation_status': status, 'export_artifact_name': pdf_name},
+            'generation_status': status, 'export_artifact_name': pdf_name,
+            'ooxml_ok': bool(ooxml_rep.get('ok')),
+            'ooxml_checks': ooxml_rep.get('checks', {}),
+            'ooxml_errors': len(ooxml_rep.get('errors') or []),
+            'fit_actions': fit_actions,
+            'fit_overflow_slides': overflow_slides,
+            'deck_ghost_story_ok': deck_rep.get('story_ok'),
+            'deck_strict_titles_ok': deck_rep.get('strict_ok'),
+            'evidence_points': ev_map['summary']['points'],
+            'evidence_all_verified': ev_map['summary']['all_verified']},
         'uncertainty': {'scanned_pages': pdf.coverage_warnings(), 'source_page_count': pdf.n_pages,
                         'evidence_scope': 'only quotes on the cited page were used; supplementary '
                                           'items are reported, not used as main evidence',
@@ -750,7 +1025,14 @@ def run(args):
             {'type': 'template', 'detail': 'slides built from %s layouts %s; master/layout/theme '
              'identical=%s, added parts=%s' % (os.path.basename(template_path),
                                                sorted(getattr(tpl, '_used', set())) or rep['layouts'],
-                                               tpl_identical, tpl_added)}],
+                                               tpl_identical, tpl_added)},
+            {'type': 'checks', 'detail': 'OOXML structure ok=%s (%d checks); ghost-deck story_ok=%s, '
+             'strict_ok=%s, action titles %d/%d; evidence points verified %d/%d; fit actions %s'
+             % (bool(ooxml_rep.get('ok')), len(ooxml_rep.get('checks') or {}),
+                deck_rep.get('story_ok'), deck_rep.get('strict_ok'),
+                (deck_rep.get('counts') or {}).get('action', 0), len(content_map),
+                ev_map['summary']['verified'], ev_map['summary']['points'],
+                [m.get('fit_action') for m in content_map])}],
         'table_pairing_diagnostics': [{'table': m.get('table_label'),
                                        'method': m.get('table_pair_method', 'plan'),
                                        'rows': len(m.get('table_rows', [])),
@@ -771,13 +1053,128 @@ def run(args):
                                                               if k.lower() in DECK_SYNONYMS),
                                         'pdf_fields': sorted(k for k, spec in contract.items()
                                                              if spec.get('ext') == 'pdf')}},
+        'version_record': build_version_record(args.pdf, template_path, args.workorder,
+                                               deck_hash),
         'elapsed_seconds': round(time.time() - t0, 2)}
     apply_contract(result, contract, case_id, deck_name)
     return result
 
 
+def write_sidecars(outdir, result):
+    """deck_check.json + evidence_map.json live next to result.json.  Never
+    written for a failed run that has no content_map (failure paths stay
+    result.json-only)."""
+    written = []
+    if not result.get('content_map'):
+        return written
+    dc = result.get('deck_check')
+    if isinstance(dc, dict) and dc:
+        with open(os.path.join(outdir, 'deck_check.json'), 'w', encoding='utf-8') as f:
+            json.dump(dc, f, ensure_ascii=False, indent=2)
+        written.append('deck_check.json')
+    ev = result.get('evidence_map')
+    if ev is not None:
+        payload = {'schema': 'evidence_map/1',
+                   'policy': 'Every point carries its cited PDF page and a verbatim quote; '
+                             'quote_on_cited_page is a page-local string match, not semantic '
+                             'completeness.',
+                   'entries': ev, 'summary': result.get('evidence_map_summary')}
+        with open(os.path.join(outdir, 'evidence_map.json'), 'w', encoding='utf-8') as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        written.append('evidence_map.json')
+    return written
+
+
+def verify_replay(a, result):
+    """Re-run the same inputs in a temp dir and compare every deterministic
+    output field (hash, content_map, evidence_map, checks, contract fields)."""
+    tmp = tempfile.mkdtemp(prefix='paper_ppt_verify_')
+    try:
+        ns = argparse.Namespace(**vars(a))
+        ns.outdir = os.path.join(tmp, 'out')
+        ns.workdir = os.path.join(tmp, 'work')
+        ns.verify = False
+        replay = run(ns)
+        return replay_compare(result, replay)
+    except Exception as e:
+        return {'ok': False, 'mismatches': ['replay_failed'],
+                'error': '%s: %s' % (type(e).__name__, str(e)[:300]), 'checked': [],
+                'original_sha256': result.get('editable_source_sha256', ''),
+                'replay_sha256': ''}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def check_deck_cli(argv):
+    """Standalone ghost-deck check: `paper_ppt.py check-deck --pptx deck.pptx`
+    or `paper_ppt.py --check-deck --pptx deck.pptx`."""
+    args = list(argv)
+    if args and args[0] == 'check-deck':
+        args = args[1:]
+    ap = argparse.ArgumentParser(prog='paper_ppt.py check-deck')
+    ap.add_argument('--check-deck', action='store_true', help='ghost-deck check mode')
+    ap.add_argument('--pptx', required=True)
+    ap.add_argument('--result', default='', help='optional result.json for slide roles')
+    ap.add_argument('--out', default='', help='deck_check.json path (default: next to deck)')
+    ap.add_argument('--strict-titles', action='store_true',
+                    help='also fail on topic-prefixed titles')
+    a = ap.parse_args(args)
+    if not os.path.isfile(a.pptx):
+        print(json.dumps({'status': 'failed', 'code': 'DECK_UNREADABLE',
+                          'detail': 'deck not found: %s' % os.path.basename(a.pptx)},
+                         ensure_ascii=False))
+        return 1
+    try:
+        from pptx import Presentation
+        prs = Presentation(a.pptx)
+    except Exception as e:
+        print(json.dumps({'status': 'failed',
+                          'code': 'PPTX_READ_TOOL_UNAVAILABLE' if 'pptx' in str(e).lower()
+                          else 'DECK_UNREADABLE',
+                          'detail': '%s: %s' % (type(e).__name__, str(e)[:300])},
+                         ensure_ascii=False))
+        return 1
+    roles = []
+    if a.result and os.path.isfile(a.result):
+        try:
+            with open(a.result, encoding='utf-8') as f:
+                roles = [m.get('role', '') for m in (json.load(f).get('content_map') or [])]
+        except Exception:
+            roles = []
+    records = []
+    for i, s in enumerate(prs.slides):
+        title = s.shapes.title.text if s.shapes.title is not None else ''
+        records.append({'slide': i + 1, 'title': title,
+                        'role': roles[i] if i < len(roles) else ''})
+    try:
+        import deck_check
+        rep = deck_check.ghost_deck(records)
+    except Exception as e:
+        print(json.dumps({'status': 'failed', 'code': 'DECK_CHECK_FAILED',
+                          'detail': '%s: %s' % (type(e).__name__, e)}, ensure_ascii=False))
+        return 1
+    rep['pptx'] = os.path.basename(a.pptx)
+    out = a.out or os.path.join(os.path.dirname(os.path.abspath(a.pptx)), 'deck_check.json')
+    try:
+        with open(out, 'w', encoding='utf-8') as f:
+            json.dump(rep, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        rep['write_error'] = str(e)
+    ok = rep.get('strict_ok') if a.strict_titles else rep.get('story_ok')
+    print(json.dumps({'status': 'success' if ok else 'partial',
+                      'deck_check': {'story_ok': rep.get('story_ok'),
+                                     'strict_ok': rep.get('strict_ok'),
+                                     'topic_titles': rep.get('topic_titles'),
+                                     'weak_titles': rep.get('weak_titles'),
+                                     'counts': rep.get('counts')},
+                      'out': os.path.basename(out)}, ensure_ascii=False))
+    return 0 if ok else 1
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and (argv[0] == 'check-deck' or '--check-deck' in argv):
+        return check_deck_cli(argv)
     if argv and argv[0] == 'inspect':
         ap = argparse.ArgumentParser(prog='paper_ppt.py inspect')
         ap.add_argument('--pdf', required=True)
@@ -811,14 +1208,28 @@ def main(argv=None):
     ap.add_argument('--workdir', default='work')
     ap.add_argument('--plan', default='', help='agent plan.json: per-slide title/bullets/table/'
                     'figure_crop/notes/seconds/sources')
+    ap.add_argument('--verify', action='store_true',
+                    help='replay the same inputs and compare deterministic outputs; mismatch -> '
+                         'status=failed, stage=verify')
+    ap.add_argument('--strict-titles', action='store_true',
+                    help='treat topic/topic-prefixed slide titles as exceptions')
     a = ap.parse_args(argv)
     os.makedirs(a.outdir, exist_ok=True)
     missing = missing_dependencies()
+    exit_code = 0
+    contract_error_fields = None
     if missing:
         result = dependency_failure_result(case_id_from_args(a), missing)
+        exit_code = 1
     else:
         try:
             result = run(a)
+        except ContractError as e:
+            result = _failure_result(a, e, stage='contract', code=e.code)
+            result['contract_report'] = {'fields': [], 'filled': [], 'unfilled': [],
+                                         'required_unmapped': e.fields, 'mapped_via': {}}
+            contract_error_fields = e.fields
+            exit_code = 2
         except Exception as e:
             result = _failure_result(a, e)
     if result.get('status') == 'failed' and not result.get('content_map'):
@@ -831,12 +1242,44 @@ def main(argv=None):
                                '', note_unfilled=False)
         except Exception:
             pass
+    if contract_error_fields:
+        cr = result.setdefault('contract_report', {})
+        cr['required_unmapped'] = contract_error_fields
+    if getattr(a, 'verify', False) and result.get('status') != 'failed':
+        ver = verify_replay(a, result)
+        result['verify'] = ver
+        if not ver.get('ok'):
+            result['status'] = 'failed'
+            result['stage'] = 'verify'
+            result.setdefault('exceptions', []).append(
+                {'code': 'VERIFY_MISMATCH',
+                 'detail': 'replay did not match: %s' % (ver.get('mismatches') or ver.get('error'))})
+            exit_code = 1
     with open(os.path.join(a.outdir, 'result.json'), 'w', encoding='utf-8') as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
-    print(json.dumps({'status': result.get('status'), 'n_map': len(result.get('content_map', [])),
-                      'checks': result.get('compliance_checks'), 'exceptions': result.get('exceptions'),
-                      'notices': result.get('notices')}, ensure_ascii=False))
-    return 0 if result.get('status') != 'failed' else 1
+    try:
+        write_sidecars(a.outdir, result)
+    except Exception:
+        pass
+    if result.get('status') == 'failed' and not exit_code:
+        exit_code = 1
+    if result.get('status') != 'failed':
+        exit_code = 0
+    try:
+        import deck_check
+        dc_summary = deck_check.summary(result.get('deck_check') or {})
+    except Exception:
+        dc_summary = None
+    print(json.dumps({'status': result.get('status'), 'stage': result.get('stage'),
+                      'n_map': len(result.get('content_map', [])),
+                      'checks': result.get('compliance_checks'),
+                      'exceptions': result.get('exceptions'),
+                      'notices': result.get('notices'),
+                      'deck_check': dc_summary,
+                      'ooxml_ok': (result.get('ooxml_check') or {}).get('ok'),
+                      'verify_ok': (result.get('verify') or {}).get('ok')},
+                     ensure_ascii=False))
+    return exit_code
 
 
 if __name__ == '__main__':

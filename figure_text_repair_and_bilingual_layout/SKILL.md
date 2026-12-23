@@ -45,7 +45,7 @@ python -B $S/labels.py --input /input --terms /app/work/edits.json --output /app
 | `id` | 必填，唯一。 |
 | `box` | 必填（未决项可省）：原图像素 `[x, y, 宽, 高]`，整数。框之间、框与 `protected` 不可重叠。 |
 | `to` | 批准文本，可含 `\n` 显式分行。删除时 `to:""` 且 `allow_empty:true`（仅在工单明确要求删除时）。 |
-| `lang` + `zh`/`en` | `lang:"bilingual"` 时按 `zh\nen` 逐行排列并校验两种语言都在；`lang:"en"` 不得含汉字。`to` 与 `lang` 同时给出时必须一致。 |
+| `lang` + `zh`/`en` | `lang:"bilingual"`（或 `双语`）时按 `zh\nen` 逐行排列并校验两种语言都在；`lang:"en"` 不得含汉字。`to` 与 `lang` 同时给出时必须一致。语言键接受常见别名（`zh_cn`/`cn`/`chinese`/`中文`/`中文译文`… 与 `en_us`/`english`/`英文`/`英文译文`…，规范 `zh`/`en` 优先）；未写 `lang` 而只给一种语言时不猜，该标签保留原像素并记未决。 |
 | `from` | 原标签文字，只用于把新字沿旧基线/旧墨迹中心对齐（单行时有用）。 |
 | `style` | 覆盖规则的任意字段（如 `rotation`、`size`、`color`、`background`、`font_index`、`mask`）。 |
 | `mask` | 与 `box` 同尺寸的灰度图路径（`>=128` 可改写）。 |
@@ -77,30 +77,30 @@ python -B $S/labels.py --input /input --terms /app/work/edits.json --output /app
 - **对齐与字号**：脚本用原图与底板（或纯色底）的差定位旧字墨迹框（贴边的紧框也算；稀疏线条/整框噪声不算）。单行优先沿用旧基线，多行沿用旧字中心，左/右对齐按旧墨迹边保留，放不下才回到框中心。字号从 `size` 逐级降到 `min_size`，同时在 `max_lines` 内断行，**不拆数字与单位的组合**（`5 mm`、`25 °C`），不在行首放置 `，。；：）】`。`padding` 在旧字本身已贴近框边时自动放宽到旧留白，避免紧框被无谓压小；但任何墨迹仍不得越出框。`ink_box` 记录为相对 `box` 左上角的 `[左, 上, 右, 下]`。
 - **`rotation`**（0/90/-90/180）：在规则或 `style` 中设置。脚本在旋转后的版面里断行、缩字号，再旋回原框尺寸合成；旧字中心经同一映射换算，新字沿文字流向和垂直流向都对齐旧块（记录 `horizontal:"flow_center"`）。按原 `box` 对齐，`--verify` 与框外零像素照常适用。
 - **`mask`**：紧邻箭头、曲线或边框时给单标签加 `mask`。脚本先取掩膜可写区的包围框作排版区（不是整个 box），再在可写区内按旧字定位与排版；只有掩膜内会写像素，掩膜外与框外都逐像素校验为零变化。文字会被掩膜裁到时该标签保留原像素并记未决（`--strict` 下退出 2）。
-- **`font_index` 与 TTC**：`font_index` 可写在规则或 `style`。`NotoSansCJK-Regular.ttc` 等集合字体在文本含汉字且未显式指定时自动取简体中文字面（`index=2`，避免默认 `0` 落到日文字形），其它字体默认 `0`；每个非空白码位仍逐字校验字形是否存在。
+- **`font_index` 与 TTC**：`font_index` 可写在规则或 `style`。`NotoSansCJK-Regular.ttc` 等集合字体在文本含汉字且未显式指定时自动取简体中文字面（`index=2`，避免默认 `0` 落到日文字形），其它字体默认 `0`；每个非空白码位仍逐字校验字形是否存在；所需码位、命中字体（`font`/`font_index`）、缺失码位与检查方法（`cmap` 或 `pillow_probe`）记入该行的 `glyph_coverage`。
 - **`background:"auto"`**：取框边缘（有 mask 时取可写区边缘）中位色；边缘不均匀则拒绝纯色覆盖，该标签保留原像素并把原因记入 `reason`。显式纯色且未传 `--clean` 时，边缘不均匀只写进 `warnings`/`limitations` 提示人工核查底纹。
 
 ## 状态、失败边界与退出码
 
 | 情形 | 退出码 | 落盘 |
 |---|---|---|
-| 全部替换/删除完成，`--verify` 通过 | 0 | `result.json.status=<成功值>`；`--verify` 重放并比对图片哈希、核对表、契约键与来源 |
-| 有标签保留原像素（`pending` 未决，或单标签问题：放不下、缺字、掩膜裁字、`auto` 拒绝、文字不可见/溢出） | 0 | `status=<partial_status>`、`pending_labels=[…]`、`limitations` 列出未决项；对应行 `operation:"kept"`、`pending:true`、`reason`、`changed_pixels:0`，这些框内像素与原图逐像素相同 |
-| 结构/配置错误：box 非四整数或越界、框重叠、重复 id、`case.json` 缺 `case_id`、空操作表、未知字体、缺 `mask` 文件、缺批准译文/语言、输出路径非法、未映射的必填契约键、图片不可读、缺 Pillow | 2 | 只写 `result.json`（`status:"fail"`、`stage:"edit"`、`limitations:[原因]`），不产出伪造图片；原因已去掉本机绝对路径 |
-| `--verify` 发现图片/核对表/契约/参数与重放不一致（含导出后被改动） | 2 | 把 `result.json` 改写为 `status:"fail"`、`stage:"verify"`，不再保留 `success` |
+| 全部替换/删除完成，`--verify` 通过 | 0 | `result.json.status=<成功值>`；`--verify` 重放并比对图片哈希、核对表（含 `glyph_coverage` 汇总）、契约键与来源 |
+| 有标签保留原像素（`pending` 未决，或单标签问题：放不下、缺字、掩膜裁字、`auto` 拒绝、文字不可见/溢出、未写 `lang` 却只给一种语言） | 0 | `status=<partial_status>`、`pending_labels=[…]`、`limitations` 列出未决项；对应行 `operation:"kept"`、`pending:true`、`reason`、`changed_pixels:0`，这些框内像素与原图逐像素相同 |
+| 结构/配置错误：box 非四整数或越界、框重叠、重复 id、`case.json` 缺 `case_id`、空操作表、未知字体、缺 `mask` 文件、缺批准译文/语言（`lang` 已声明却缺该语言文本，或既无 `to` 也无任何语言键）、输出路径非法、未映射的必填契约键、图片不可读、缺 Pillow | 2 | 只写 `result.json`（`status:"fail"`、`stage:"edit"`、`limitations:[原因]`），不产出伪造图片；原因已去掉本机绝对路径 |
+| `--verify` 发现图片/核对表/契约/参数与重放不一致（含导出后用合法 PNG 改像素、核对表或 `glyph_coverage` 被改） | 2 | 把 `result.json` 改写为 `status:"fail"`、`stage:"verify"`，不再保留 `success` |
 
 `--strict`（或规则 `on_label_error:"fail"`）把上表第二类也变成退出 2 硬失败，并指出是哪个标签。单标签问题默认不拖垮整张图；`pending` 只用于确实无法确定的标签，不能用来掩盖没做完的活。
 
 ## 交付检查
 
 1. `result.json`：`case_id`、`status`、各契约键路径（文件真实存在且可读）、`pending_labels` 为空；非空就逐条修掉后重跑。
-2. `labels_check.json`：逐项核对 `to`（与批准文本逐字一致）、`codepoints`、`lines`（断行后拼起来等于 `to` 去掉 `\n`）、`font_size`、`font_file`/`font_index`、`operation`（`replace`/`delete`/`kept`）、`ink_box`、`alignment`、`warnings`、`changed_pixels`；`outside_changed_pixels` 必须为 0。
+2. `labels_check.json`：逐项核对 `to`（与批准文本逐字一致）、`codepoints`、`lines`（断行后拼起来等于 `to` 去掉 `\n`）、`font_size`、`font_file`/`font_index`、`operation`（`replace`/`delete`/`kept`）、`ink_box`、`alignment`、`warnings`、`changed_pixels`、`glyph_coverage`（每行 `required`/`missing` 码位、`font`/`font_index`、`method`；表头汇总 `required_codepoints`/`missing_codepoints`/`fonts`/`methods`/`fonttools_available`，`missing_codepoints` 应为空）；`outside_changed_pixels` 必须为 0。
 3. 打开原尺寸整图与局部放大图，逐字对照语言版本、科学限定语和指向关系，特别区分 `µ`/`μ`、`−`/`-`、`′`/`'`、上下标；确认旧字无残影、箭头/边框/刻度未被擦除、文字不遮关键图形、双语两行不漏词。公式优先保留批准的 Unicode 上下标与负号，TeX 控制命令不得直接排进图；复杂二维公式需要独立数学排版工具并人工核对。
 4. 改动过任何像素或参数就重跑编辑并重新 `--verify`，不要手改 `labels_check.json` 或 `result.json` 里的哈希。
 
 ## 依赖与限制
 
-- 仅需 Pillow ≥ 9.2；`fontTools`（可选，读 TTC 面名；缺了按文件名回退）、`tesseract`（可选，`--probe` 候选框）缺了都诚实降级。缺 Pillow 时退出 2 并提示安装，不抛裸 traceback。
+- 仅需 Pillow ≥ 9.2；`fontTools`（可选，读 TTC 面名与 cmap 字形覆盖；缺了按文件名回退，覆盖改由 Pillow 缺字探针校验并如实记 `method:"pillow_probe"`）、`tesseract`（可选，`--probe` 候选框）缺了都诚实降级。缺 Pillow 时退出 2 并提示安装，不抛裸 traceback。
 - 脚本本身不调用任何在线生图服务，也不需要网络；需要生成式修补时由 agent 用环境提供的工具产出底板，再用 `--clean/--model/--model-meta` 接入并记录回执。本地无法验证生图模型的修补质量。
 - `--verify` 只证明“从输入重放能逐字节/逐像素复现、框外零变化”，不等于 OCR 或语义审阅；底纹修补质量、文字是否遮挡关键图形、标签与对象的指向关系仍须人工看图确认。
 - 字体需覆盖目标字符（英文科学符号建议 DejaVu Sans 一类，中文用含简体字面的字体）；脚本不改图上旧字的颜色推断，颜色与字号服从规则。

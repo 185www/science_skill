@@ -1,6 +1,6 @@
 ---
 name: scientific-figure-pipeline
-description: Turn a CSV or SQLite table into a publication-ready, traceable figure - choose the chart for the question, write plan.json, then render a 300 dpi PNG and vector PDF with caption, per-point marks, group statistics, QA, an independent audit and a byte-identical replay. Use when a task asks for data visualization, a chart or plot from tabular data, or a result.json that must satisfy an output_contract.
+description: Turn a CSV or SQLite table into a publication-ready, traceable figure - choose the chart (candidates, rejected kinds, encoding, anti-patterns), write plan.json, render a 300 dpi PNG and vector PDF with caption, per-point marks, stats.json, layout/glyph QA, an independent audit and a --verify replay. Use when a task asks for data visualization, a chart or plot from tabular data, or a result.json that must satisfy an output_contract.
 ---
 
 # 从数据到可复核图件（scientific-figure-pipeline）
@@ -23,14 +23,28 @@ python -B <SKILL_DIR>/scripts/make_figure.py --input <INPUT_CSV_OR_SQLITE> \
     --plan <WORK>/plan.json --contract /input/case.json --out /app/output
 ```
 
-1. 复制最小 `plan.json`，改实际列名、图型、标签、误差、尺寸与单位换算后运行，
-   读 `result.json`（`status`、`limitations`、`audit_ok`、`output_contract_check`）。
+1. 复制最小 `plan.json`（或先用下方 `choose_chart.py` 生成）改实际列名、图型、
+   标签、误差、尺寸与单位换算，运行并读 `result.json`（`status`、`limitations`、
+   `audit_ok`、`chart_choice`、`stats_file`、`output_contract_check`）。
 2. 可选预检：加 `--dry-run` 只做数据加载、清洗、统计与契约字段名校验（不出图、
    不产出图件，`result.json` 标 `dry_run: true`），确认 plan 正确后去掉该参数正式出图。
-3. 回放：`python -B <OUTPUT>/plot.py --input <INPUT> --out <FRESH_DIR>`，PNG/PDF/marks/
-   cleaned/caption/plot.py/JSON 逐字节一致（导出固定 PDF 元数据，无时间戳差异）；不要二次
-   修补图件。单独复查：`python -B <SKILL_DIR>/scripts/audit.py --input <INPUT> --out <OUTPUT> --write`
-   （退出码 0 = 独立复算全部一致，1 = 有 `issues`）。
+3. 独立复查：`python -B <SKILL_DIR>/scripts/audit.py --input <INPUT> --out <OUTPUT> --write`
+   （退出码 0 = 独立复算全部一致，1 = 有 `issues`；会独立重算 `stats.json`）。
+4. 重放校验：`python -B <SKILL_DIR>/scripts/make_figure.py --input <INPUT> \
+   --plan <PLAN> --contract <CASE> --out <OUTPUT> --verify`。按相同输入/plan/契约重新渲染
+   到临时目录，逐文件比对 SHA-256（含 PNG/PDF、`qa`、`stats.json`、`marks`、`caption`、
+   `audit.json` 与 `_meta/`），结果写 `verify.json`；一致退出 0，任何差异会把 `result.json`
+   改写为 `status=failed, stage=verify` 并退出 2。也可直接回放
+   `python -B <OUTPUT>/plot.py --input <INPUT> --out <FRESH_DIR>`（逐字节一致；导出固定
+   PDF 元数据，无时间戳差异）；不要二次修补图件。
+
+可选（推荐先做）：只读数据，按列画像与 `--goal` 选型，写出带 `chart_choice` 的
+`plan.json`，再交给上面的 `make_figure.py`：
+
+```sh
+python -B <SKILL_DIR>/scripts/choose_chart.py --input <INPUT_CSV_OR_SQLITE> \
+    --out <WORK> --goal "compare group means" --unit mg
+```
 
 退出码：`0` = `ok`/`partial`；`2` = `failed`；`3` = `needs_input`（已写
 `plan.template.json`，补齐列名后重跑）。自动化调用方按退出码即可区分三种结局；
@@ -48,6 +62,23 @@ stdout 最后一行是一条 JSON 摘要（窄代码页终端下自动退化为 
 
 不提供饼图（无序分类比较）与并列柱（时间序列）等不匹配图型；工单要求时写入 limitations。
 
+## 图表选择记录（chart_choice）
+
+`scripts/choose_chart.py --input <表> --out <WORK> --goal "<读者要记住什么>" [--unit mg]`
+按真实表头的列画像（数值/分类/基数/缺失）推荐图型并写 `plan.json`：
+
+- `chart_choice.candidates`：2–3 个候选（`recommended` + `alternative`），每个带选择理由；
+- `chart_choice.rejected`：被否方案（`pie`、`dual_axis`、`bar` 等）与原因；
+- `chart_choice.encoding`：x/y/颜色/形状/面积/分面的映射（如 group：x=组、y=值、颜色与形状=组，
+  面积固定；heatmap 颜色固定 Pearson r ∈ [-1, 1]）；
+- `chart_choice.anti_patterns`：9 项反模式检查（饼图 >5 类、双轴、面积/角度编码、截断轴、
+  对数轴当线性、类别 >7、密集热图标注、缺单位、`line` 重复 x），每项带 `triggered`/`detail`。
+
+`plan.json` 也可手写 `chart_choice`；`make_figure.py` 运行时按实际画出的数据重算触发项
+（不照抄旧声明），合并结果写进 `result.json` 与 `qa.json`。触发项只把 `status` 降为
+`partial` 并在 `limitations` 记 `chart choice anti-pattern: <id>`，**不阻断主图**；
+`chart_choice.ok` 为真表示本次无触发项。`choose_chart.py` 失败时 stderr 一行 `FAILED:`、退出 2。
+
 ## 最小示例（示意）
 
 `example.csv`：`id,group,value` + 4 行（s1,A,2 / s2,A,4 / s3,B,6 / s4,B,8）。示意输出非正式案例结果。
@@ -58,9 +89,10 @@ stdout 最后一行是一条 JSON 摘要（窄代码页终端下自动退化为 
 ```
 
 运行后 A、B 各 2 个观测，均值 3 和 7 mg。默认产出 `figure.png`/`figure.pdf`、`caption.md`、
-`marks.csv`、`cleaned.csv`、`plot.py`、`export.json`（qa）、`result.json`、`audit.json` 与
-`_meta/`（`recipe.json`、`case-lock.json`、`replay/` 脚本副本）。`scatter`/`line` 不写
-`cleaned.csv`（逐点来源在 `marks.csv` 的 `source_loc`）。
+`marks.csv`、`cleaned.csv`、`plot.py`、`export.json`（qa）、`stats.json`、`result.json`、
+`audit.json` 与 `_meta/`（`recipe.json`、`case-lock.json`、`replay/` 脚本副本）；
+`--verify` 另写 `verify.json`。`scatter`/`line` 不写 `cleaned.csv`（逐点来源在
+`marks.csv` 的 `source_loc`）。
 
 ## plan.json 字段（工单到参数）
 
@@ -78,8 +110,10 @@ stdout 最后一行是一条 JSON 摘要（窄代码页终端下自动退化为 
 | 输出文件名 | `"outputs": {"figure":"fig1.png"}`——**允许部分覆盖**，未写的键沿用默认名，合并后才校验；可用安全相对子路径（`figures/fig1.png`） |
 | 契约非路径字段回填 | `"contract_values": {"<契约键>": "<值>"}`，给契约**没有固定 value** 的非 path 字段提供值（覆盖带固定 value 的字段会被契约校验标 `bad`） |
 | 多面板 | `"x"`、`"values": [...]`、`"series"`、`"units": {"<列>":"<单位>"}`（见下） |
+| 选型记录（可选） | `"chart_choice"`：`choose_chart.py` 写出（候选/否决/编码/反模式）；运行时触发项会重算并回显 |
 
-`plan` 必须是一个 JSON 对象；`_` 开头的键（如 `_comment`）不会进入 `_meta/recipe.json`。
+`plan` 必须是一个 JSON 对象；`_` 开头的键（如 `_comment`、`choose_chart.py` 写的
+`_headers`/`_profile`）不会进入 `_meta/recipe.json`。
 
 ## output_contract 规则
 
@@ -115,10 +149,28 @@ stdout 最后一行是一条 JSON 摘要（窄代码页终端下自动退化为 
 - `audit.py` 用独立代码（仅标准库、不导入 figlib）从原始输入复算全部数字与坐标，并检查
   交付的 JSON/CSV/MD 中不含本机绝对路径。
 
+## 统计量单源、排版 lint 与字形覆盖
+
+- `stats.json`（`schema: stats/v1`）是图中统计量的唯一来源：group/box 存每组
+  `n/mean/sd/sem/err`，hist 存 `bin_edges/counts/total_count`，heatmap 存
+  `variables/correlations`，scatter/line 存 `points_by_panel/points_by_series/n_points`；
+  `result.json` 与 `qa.json` 的 `stats_file` 指向它。`audit.py` 从原始输入独立重算并逐项
+  比对 `stats.json`，篡改任一统计量即 audit 失败（退出 1）。
+- `qa.json.layout_lint` 来自渲染后 Agg renderer 对可见文字 bbox 的实测：
+  `text_out_of_canvas`（越界，带 bbox 与画布 pt 尺寸）、`text_overlap`（文字互压，带双方 bbox
+  与重叠面积）、`min_font_size`（<5.5 pt）、`legend_overlaps_axes`（图例压坐标区）。只检查真正
+  绘制的刻度（locator 给到视图外、实际不画的 tick 不算）。警告不阻断主图：
+  `status=partial` 且 `limitations` 记 `layout lint: ...`；审计核对“有警告必须在 limitations 披露”。
+- 字体：`font.family` 始终写成列表（选定字体 → 已装 CJK 字体 → DejaVu Sans），matplotlib 才会
+  逐字形回退；`fontTools` cmap 检查所有标签码位，缺字写 `glyph_coverage.missing`（字符+码位）
+  并记 limitations/`partial`，不画方框、不静默。`qa.json` 记录 `font_used` 与 `font_chain`；
+  缺 `fontTools` 时 `glyph_coverage.checked=false`（不伪造覆盖结论）。
+
 ## 状态、失败与边界
 
-- 状态：`ok`；`partial` 缺可选检查（如无 PyMuPDF）或契约字段未满足；`failed` 运行/审计
-  失败；`needs_input` 缺列。`ok_state`/`success_status` 类契约键回填的就是这个状态。
+- 状态：`ok`；`partial` 缺可选检查（如无 PyMuPDF）、契约字段未满足、或 layout lint / 缺字 /
+  反模式警告；`failed` 运行/审计/`--verify` 失败；`needs_input` 缺列。
+  `ok_state`/`success_status` 类契约键回填的就是这个状态。
 - `needs_input`：退出码 `3`；`result.json` 含 `case_id`、`limitations`、
   `output_contract_check`、`plan_file`，六产物字段全 `null` 不伪造；同时写
   `plan.template.json`（含真实表头）。触发条件：`group`/`box` 缺 `group`/`value` 列、
@@ -157,3 +209,9 @@ stdout 最后一行是一条 JSON 摘要（窄代码页终端下自动退化为 
   只有 PNG/PDF 字节变化，`marks.csv`/`cleaned.csv`/`caption.md`/`result.json` 不受影响。
 - 每面板只画 1 个 y 轴（无双 y 轴）；不做多页/多文件输出；不做图像后期美化。
 - `audit.py` 的路径扫描只覆盖交付的 JSON/CSV/MD（不含 `_meta/` 与二进制图件）。
+- `layout_lint` 只在文字与文字/画布/图例之间做 bbox 检查，不量化文字压住数据点的比例，
+  也不做像素级视觉回归；`min_font_size` 只针对 matplotlib 文字对象（色标刻度同样覆盖）。
+- `--verify` 的逐字节一致要求同一机器、同一 matplotlib/Pillow/PyMuPDF 版本与同一套字体；
+  换版本/字体只影响图件字节，数据类产物仍可比对，但 `--verify` 会按设计报告差异并判失败。
+- `glyph_coverage` 依赖 fontTools 的 cmap；无 fontTools 时跳过并在 `checked=false` 说明，
+  不声称已检查字形。

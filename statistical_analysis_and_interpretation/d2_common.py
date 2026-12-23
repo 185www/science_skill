@@ -14,7 +14,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 
 MISSING_TOKENS = {"", "na", "nan", "null", "none", "n/a", "missing", "."}
 UNIT_CANDIDATES = ("coupon", "specimen", "sample_id", "subject_id", "pair_id", "participant_id",
@@ -34,6 +34,8 @@ CONTRACT_ALIASES = {
     "plots": ("plots", "figure", "figures"),
     "data": ("data", "csv", "table"),
     "script": ("script", "code"),
+    "plan": ("plan", "analysis_plan"),
+    "assumptions": ("assumptions", "assumption_checks"),
 }
 CONTRACT_KEYS = tuple(CONTRACT_ALIASES)
 ALLOWED_SQLITE_ACTIONS = (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION,
@@ -49,6 +51,19 @@ def die(msg, code=2):
     sys.stderr.write("ERROR: %s\n" % msg)
     sys.exit(code)
 
+def display_path(p):
+    """Portable label for messages/artifacts: basename only, never an absolute path.
+
+    Failed diagnostics must stay reproducible without leaking the caller's
+    temporary directory (artifacts are checked for temp-path leaks)."""
+    if p is None:
+        return ""
+    try:
+        name = Path(str(p)).name
+    except (TypeError, ValueError):
+        return str(p)
+    return name or str(p)
+
 def read_json(path):
     with open(path, "r", encoding="utf-8") as fh:
         return json.load(fh)
@@ -63,9 +78,9 @@ def load_case(case_path):
     try:
         obj = read_json(p)
     except (OSError, ValueError) as exc:
-        raise SkillFailure("cannot read case file %s: %s" % (case_path, exc))
+        raise SkillFailure("cannot read case file %s: %s" % (display_path(case_path), exc))
     if not isinstance(obj, dict):
-        raise SkillFailure("case file %s must contain a JSON object" % case_path)
+        raise SkillFailure("case file %s must contain a JSON object" % display_path(case_path))
     return obj, p
 
 def write_json(path, obj):
@@ -165,14 +180,14 @@ def read_table_file(path):
     """Read a delimited text table -> (header, body, meta)."""
     p = Path(path)
     if not p.is_file():
-        raise SkillFailure("input file not found: %s" % path)
+        raise SkillFailure("input file not found: %s" % display_path(path))
     raw = p.read_bytes()
-    text, enc = decode_text(raw, str(path))
+    text, enc = decode_text(raw, display_path(path))
     delim = detect_delimiter(text)
     rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delim))
     rows = [r for r in rows if any(c.strip() for c in r)]
     if not rows:
-        raise SkillFailure("input table is empty: %s" % path)
+        raise SkillFailure("input table is empty: %s" % display_path(path))
     header = [h.strip() for h in rows[0]]
     _validate_header(header)
     # ragged rows (trailing cells omitted or extra cells) are padded/truncated to the
@@ -236,9 +251,9 @@ def read_sqlite_table(path, table=None, where=None):
     """Read-only SELECT of a SQLite table/view -> (header, body, meta)."""
     p = Path(path)
     if not p.is_file():
-        raise SkillFailure("input file not found: %s" % path)
+        raise SkillFailure("input file not found: %s" % display_path(path))
     if p.suffix.lower() not in SQLITE_SUFFIXES:
-        raise SkillFailure("not a SQLite file: %s" % path)
+        raise SkillFailure("not a SQLite file: %s" % display_path(path))
     sha_before, size_before = sha256_file(p), p.stat().st_size
     try:
         conn = open_sqlite_ro(p)
@@ -249,7 +264,7 @@ def read_sqlite_table(path, table=None, where=None):
             "SELECT name FROM sqlite_master WHERE type IN ('table','view') "
             "AND name NOT LIKE 'sqlite_%' ORDER BY name")]
         if not tabs:
-            raise SkillFailure("SQLite database has no tables or views: %s" % path)
+            raise SkillFailure("SQLite database has no tables or views: %s" % display_path(path))
         if table is None:
             if len(tabs) != 1:
                 raise SkillFailure("SQLite has tables/views %r; pass --table" % (tabs,))
@@ -298,19 +313,19 @@ def find_input(input_arg, case_arg):
         if len(files) == 1:
             return files[0]
         if not files:
-            raise SkillFailure("input directory %s contains no data file" % input_arg)
+            raise SkillFailure("input directory %s contains no data file" % display_path(input_arg))
         raise SkillFailure("input directory %s contains several data files %r; pass --input explicitly"
-                           % (input_arg, [f.name for f in files]))
+                           % (display_path(input_arg), [f.name for f in files]))
     if case_arg and Path(case_arg).is_file():
         sibling = Path(case_arg).parent / str(input_arg)
         if sibling.is_file():
             return sibling
-    raise SkillFailure("input file not found: %s" % input_arg)
+    raise SkillFailure("input file not found: %s" % display_path(input_arg))
 
 def read_input(path, table=None, where=None):
     p = Path(path)
     if not p.is_file():
-        raise SkillFailure("input file not found: %s" % path)
+        raise SkillFailure("input file not found: %s" % display_path(path))
     if p.suffix.lower() in SQLITE_SUFFIXES:
         return read_sqlite_table(p, table, where)
     return read_table_file(p)
@@ -591,6 +606,232 @@ def write_audit_files(out_dir, rel_path, audit_rows):
         w.writerow(["row", "action", "reason"])
         for r in sorted(audit_rows, key=lambda r: (r.get("row", 0), r.get("action", ""))):
             w.writerow([r.get("row", ""), r.get("action", ""), r.get("reason", "")])
+
+# ------------------------------------------- analysis plan / assumptions / verify
+def tree_digest(root):
+    """Relative path -> SHA-256 for every file under root (deterministic order)."""
+    base = Path(root)
+    if not base.is_dir():
+        return {}
+    return {p.relative_to(base).as_posix(): sha256_file(p)
+            for p in sorted(base.rglob("*")) if p.is_file()}
+
+def data_quality(input_rows, audit_rows):
+    """Row-level cleaning summary derived from the audit trail."""
+    actions = {}
+    for rec in audit_rows or []:
+        key = rec.get("action", "unknown")
+        actions[key] = actions.get(key, 0) + 1
+    excluded = sum(v for k, v in actions.items() if k != "aggregated")
+    rate = (excluded / input_rows) if input_rows else 0.0
+    return {"input_rows": input_rows, "excluded_rows": excluded,
+            "rows_retained_before_aggregation": max(input_rows - excluded, 0),
+            "exclusion_rate": rate, "by_action": actions,
+            "aggregated_units": actions.get("aggregated", 0)}
+
+def aggregate_check(flags):
+    """Combine per-item booleans: any False -> False; any unknown (None) -> None."""
+    if any(f is False for f in flags):
+        return False
+    if any(f is None for f in flags):
+        return None
+    return True
+
+def conclusion_consistency(p_raw, p_adjusted, ci_lower, ci_upper, ci_level, alpha,
+                           post_hoc=False):
+    """Significance verdict that is only claimed when adjusted p and CI agree."""
+    out = {"alpha": alpha, "p_raw": p_raw, "p_adjusted": p_adjusted,
+           "ci_level": ci_level, "ci_lower": ci_lower, "ci_upper": ci_upper,
+           "significant_raw": None, "significant_adjusted": None,
+           "ci_excludes_zero": None, "conclusion_consistent": None,
+           "conclusion": "undetermined"}
+    if p_raw is not None:
+        out["significant_raw"] = p_raw < alpha
+    if p_adjusted is not None:
+        out["significant_adjusted"] = p_adjusted < alpha
+    if ci_lower is not None and ci_upper is not None:
+        out["ci_excludes_zero"] = bool(
+            (ci_lower > 0.0 and ci_upper > 0.0) or (ci_lower < 0.0 and ci_upper < 0.0))
+    adj, ci = out["significant_adjusted"], out["ci_excludes_zero"]
+    if adj is not None and ci is not None:
+        out["conclusion_consistent"] = (adj == ci)
+    if post_hoc:
+        out["conclusion"] = ("post_hoc: exploratory only; not a confirmatory claim"
+                             + ("" if out["conclusion_consistent"] is not False
+                                else "; adjusted p and CI disagree"))
+    elif adj is not None and ci is not None:
+        if adj and ci:
+            out["conclusion"] = ("statistically significant at alpha (adjusted p < alpha); "
+                                 "CI excludes 0")
+        elif (not adj) and (not ci):
+            out["conclusion"] = "not statistically significant at alpha; CI includes 0"
+        else:
+            out["conclusion"] = "inconclusive: adjusted p and CI disagree"
+    return out
+
+def summarize_effect(effect):
+    """One comparable effect-size block: name, value, CI, plus secondary location info."""
+    if not effect:
+        return None
+    if effect.get("cohens_d") is not None:
+        out = {"name": "cohens_d", "value": effect["cohens_d"],
+               "ci_lower": effect.get("d_ci_lower"), "ci_upper": effect.get("d_ci_upper")}
+    elif effect.get("cohens_dz") is not None:
+        out = {"name": "cohens_dz", "value": effect["cohens_dz"],
+               "ci_lower": effect.get("dz_ci_lower"), "ci_upper": effect.get("dz_ci_upper")}
+    elif effect.get("r_rb") is not None:
+        # this implementation has no interval estimator for rank-biserial r
+        out = {"name": "rank_biserial", "value": effect["r_rb"],
+               "ci_lower": None, "ci_upper": None}
+    elif effect.get("standardized_beta") is not None:
+        out = {"name": "standardized_beta", "value": effect["standardized_beta"],
+               "ci_lower": effect.get("standardized_beta_ci_lower"),
+               "ci_upper": effect.get("standardized_beta_ci_upper")}
+    else:
+        return None
+    if effect.get("hedges_g") is not None:
+        out["hedges_g"] = effect["hedges_g"]
+    for key in ("hl_shift", "hl_shift_ci_lower", "hl_shift_ci_upper",
+                "hl_pseudomedian", "hl_pseudomedian_ci_lower",
+                "hl_pseudomedian_ci_upper", "cles", "direction", "hl_ci_mode", "note"):
+        if effect.get(key) is not None:
+            out[key] = effect[key]
+    return out
+
+def build_comparison(cid, label, estimate, unit, ci_lower, ci_upper, ci_level,
+                     statistic_name, statistic, df, p_raw, p_adjusted, correction,
+                     family_size, n, effect, alpha, post_hoc=False):
+    """Uniform per-comparison record: estimate, CI, effect size, raw/corrected p, n."""
+    return {"id": cid, "label": label, "estimate": estimate, "unit": unit or None,
+            "ci_level": ci_level, "ci_lower": ci_lower, "ci_upper": ci_upper,
+            "statistic": {"name": statistic_name, "value": statistic, "df": df},
+            "p_raw": p_raw, "p_adjusted": p_adjusted, "correction": correction,
+            "family_size": family_size, "n": n,
+            "effect_size": summarize_effect(effect), "post_hoc": bool(post_hoc),
+            "conclusion": conclusion_consistency(p_raw, p_adjusted, ci_lower, ci_upper,
+                                                 ci_level, alpha, post_hoc)}
+
+def reconcile_tests(planned_tests, reported_tests):
+    """planned vs reported test ids -> omitted (planned but not reported) and unexpected."""
+    planned_ids = [t["id"] for t in planned_tests]
+    reported_ids = []
+    for t in reported_tests:
+        tid = t["id"] if isinstance(t, dict) else t
+        if tid not in reported_ids:
+            reported_ids.append(tid)
+    return {"planned_tests": planned_ids, "reported_tests": reported_ids,
+            "omitted_tests": [i for i in planned_ids if i not in reported_ids],
+            "unexpected_tests": [i for i in reported_ids if i not in planned_ids]}
+
+def build_plan(case_id, design, alpha, ci_level, planned_tests, multiplicity,
+               missing_data, effect_size, hypotheses=None, seed=None, extras=None):
+    """analysis_plan.json: hypotheses, tests, alpha, correction, missing rule, effect size."""
+    plan = {
+        "plan_version": 1, "case_id": case_id, "design": design,
+        "alpha": alpha, "ci_level": ci_level,
+        "hypotheses": hypotheses or {
+            "null": "no difference / no association (two-sided)",
+            "alternative": "two-sided difference / association"},
+        "planned_tests": planned_tests,
+        "multiplicity": multiplicity,
+        "missing_data": missing_data,
+        "effect_size": effect_size,
+        "seed": seed,
+    }
+    if extras:
+        plan.update(extras)
+    return plan
+
+def build_assumptions(case_id, design, alpha, checks, recommended_test, chosen_test,
+                      assumption_driven_switch, selection_rule, data_quality_block=None,
+                      limitations=None, notes=None):
+    obj = {
+        "assumptions_version": 1, "case_id": case_id, "design": design,
+        "alpha": alpha, "checks": checks,
+        "recommended_test": recommended_test, "chosen_test": chosen_test,
+        "assumption_driven_switch": bool(assumption_driven_switch),
+        "selection_rule": selection_rule,
+        "data_quality": data_quality_block,
+        "notes": list(notes or []), "limitations": list(limitations or []),
+    }
+    return obj
+
+def replay_verify(script_path, argv, out_dir):
+    """Re-run the same command into a fresh temp dir and compare every artifact.
+
+    Returns a JSON-safe dict; never includes absolute temp paths."""
+    import subprocess
+    import tempfile
+    out_dir = Path(out_dir)
+
+    def child_args(tmp_out):
+        args, i = [], 0
+        while i < len(argv):
+            tok = argv[i]
+            if tok == "--verify":
+                i += 1
+                continue
+            if tok == "--out" and i + 1 < len(argv):
+                args += ["--out", str(tmp_out)]
+                i += 2
+                continue
+            if tok.startswith("--out="):
+                args.append("--out=" + str(tmp_out))
+                i += 1
+                continue
+            args.append(tok)
+            i += 1
+        return args
+
+    with tempfile.TemporaryDirectory(prefix="d2_verify_") as td:
+        tmp_out = Path(td) / "replay"
+        cmd = [sys.executable, "-B", str(Path(script_path).resolve())] + child_args(tmp_out)
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        try:
+            proc = subprocess.run(cmd, cwd=os.getcwd(), env=env, capture_output=True,
+                                  text=True, encoding="utf-8", errors="replace")
+            rc, stderr = proc.returncode, proc.stderr or ""
+        except OSError as exc:
+            rc, stderr = -1, str(exc)
+        main_digest = tree_digest(out_dir)
+        replay_digest = tree_digest(tmp_out)
+        mismatched = sorted(k for k in set(main_digest) | set(replay_digest)
+                            if main_digest.get(k) != replay_digest.get(k))
+        if "result.json" in mismatched:
+            # re-verifying an already verified tree: the only allowed difference is the
+            # previous verify block itself; compare the remaining result content
+            try:
+                a = json.loads((out_dir / "result.json").read_text(encoding="utf-8"))
+                b = json.loads((tmp_out / "result.json").read_text(encoding="utf-8"))
+                a.pop("verify", None)
+                b.pop("verify", None)
+                if a == b:
+                    mismatched.remove("result.json")
+            except (OSError, ValueError):
+                pass
+        ok = rc == 0 and not mismatched
+        return {"status": "ok" if ok else "mismatch",
+                "method": "same command re-run into a fresh directory; SHA-256 of every artifact compared",
+                "replay_exit_code": rc, "files_compared": len(main_digest),
+                "reported_files": len(replay_digest),
+                "mismatched_files": mismatched,
+                "stderr_tail": stderr.strip()[-300:] if stderr.strip() else ""}
+
+def apply_verify(out_dir, result, script_path, argv):
+    """Run replay_verify and finalize result.json. Status becomes failed on mismatch."""
+    v = replay_verify(script_path, argv, out_dir)
+    result = dict(result)
+    result["verify"] = v
+    if v["status"] != "ok":
+        result["status"] = "failed"
+        result["stage"] = "verify"
+        result["error"] = ("verify: replay did not reproduce the artifacts (%s)"
+                           % ("no differences listed" if not v["mismatched_files"]
+                              else ", ".join(v["mismatched_files"])))
+        write_json(Path(out_dir) / "result.json", result)
+        return result, False
+    write_json(Path(out_dir) / "result.json", result)
+    return result, True
 
 # -------------------------------------------------------------- distributions
 def _betacf(a, b, x):

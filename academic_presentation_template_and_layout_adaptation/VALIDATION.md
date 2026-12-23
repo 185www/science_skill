@@ -1,82 +1,62 @@
 # VALIDATION — P3 学术 PPT 模板迁移（academic-template-transfer）
 
-本文只记录**真实运行**得到的命令、数字与截图级结论；所有样例均为本地合成，**不代表平台分数**，也未在组织方 3 个固定案例上运行。未验证项集中列在末尾。
+本文只记录**真实运行**得到的命令、数字与结论；所有样例均为本地合成，**不代表平台分数**，也未在组织方 3 个固定案例上运行。未验证项集中列在末尾。本轮（R8）数字为 2026-12-23 在 Linux 沙箱实测。
 
 ## 1. 实测环境
 
 | 项 | 实测值 |
 |-|-|
-| 系统 / Python | win32，Python 3.13.14 |
-| 必需依赖 | lxml 6.2.1.0（libxml2 2.11.9）；技能本体不需要 python-pptx（仅本地探索脚本用它造样例） |
-| PDF 核验 | PyMuPDF 1.28.6（`pymupdf`） |
-| PDF 导出 | **无** LibreOffice / `soffice` / `libreoffice`；Windows PowerPoint COM 可用（真实导出，`export_engine=powerpoint-com`） |
-| Poppler | 无 `pdfinfo` / `pdftotext` / `pdftoppm`（回退路径未触发） |
+| 系统 / Python | Linux，Python 3.12.4 |
+| 必需依赖 | lxml 6.1.0.0（libxml2 2.14.6）；技能本体不需要 `python-pptx` |
+| PDF 核验 | PyMuPDF 1.24.14（`pymupdf`）；PATH 中另有 Poppler `pdfinfo`/`pdftotext`/`pdftoppm`（回退未触发） |
+| PDF 导出 | LibreOffice 24.2.7.2（`/usr/bin/soffice`），`export_engine=libreoffice-soffice`；无 PowerPoint COM（Linux 不尝试） |
 | 复跑隔离 | 每次运行设 `PYTHONDONTWRITEBYTECODE=1` 并以 `python -B` 启动 |
 
-## 2. 仓库内自测：`selftest.py`（纯标准库，可独立运行）
+## 2. 仓库内自测：`selftest.py`
 
 ```sh
 cd science_skill/academic_presentation_template_and_layout_adaptation && PYTHONDONTWRITEBYTECODE=1 python -B selftest.py
 ```
 
-实测结果：**`passed=288 failed=0 skipped=0`，退出码 0，耗时约 78 秒**。自测用 `zipfile` + `ElementTree` 在 `tempfile.mkdtemp()` 中合成 4 页 4:3 起始稿与 16:9 目标模板（母版/4 版式/自定义主题字体与主色/备注母版/图片/表格/分组），黑盒调用 `scripts/verify.py` 子进程并解析产出的 `.pptx`/`result.json`；结束时删除临时目录，技能目录快照前后哈希完全一致（无 `__pycache__`/`.pyc`/新文件）。
+**实测（R8）：`passed=326 failed=0 skipped=0`，退出码 0，耗时 40.5–41.1 秒（两次完整运行）**（R7 为 288 条、约 78 秒；本轮只增不减）。自测用 `zipfile` + `ElementTree` 在 `tempfile.mkdtemp()` 中合成 4 页 4:3 起始稿（含标题/正文/备注/表格/裁切图片/分组，以及可选的溢出文本）与 16:9 目标模板（母版/4 版式/主题/备注母版，Opening 版式含 1 个 `University Logo` 非占位符形状），黑盒调用 `scripts/verify.py` 子进程并解析 `.pptx`/`result.json`；结束时删除临时目录，技能目录快照前后一致（无 `__pycache__`/`.pyc`/新文件）。
 
 | 场景 | 实测断言要点 |
 |-|-|
-| 正常路径（4:3 → 16:9，0 页模板） | 退出码 0、`status=success`、`export_engine=powerpoint-com`、4 张预览 PNG；`plan.json == result.plan`，`total_seconds=105`（15/30/35/25），每页 `checks` 10 项全真；`sources` 顶层字段 4 条 |
-| 模板部件字节 | 模板 11 个 `slideMasters`/`slideLayouts`/`theme` 部件（含 `.rels`）在输出中逐字节相同，未新增母版/版式 |
-| 原文 / 备注 | 4 页 `a:t` 序列 2/3/13/2 条与源稿逐字相同；4 条备注逐字相同（含 `σ = 1.25 mS/cm`、`η = 91.5%`、`±0.05 °C`、`82%`、`4.5 V`） |
-| 继承与清理 | 占位符无 `p:style`、无 `spPr` 显式几何、无 `rPr@sz/b/i/u`、无直接填充/字体；图片字节与 `srcRect`（`l=10000 r=10000`）与源稿一致；两页 `cNvPr` id 唯一 |
-| 画布与元数据 | `sldSz=(12192000, 6858000) type=screen16x9`；`app.xml Slides=4 Notes=4 PresentationFormat=Widescreen`；`presentation.xml` 子元素顺序 `sldMasterIdLst → notesMasterIdLst → sldIdLst → sldSz → notesSz` |
-| 几何缩放 | 自由表格（`graphicFrame` 的 `p:xfrm`）x 由 457200 → 1981200（+dx 1524000）；分组 x 由 5303520 → 6827520；尺寸不变（等比 1.0 + 居中） |
-| 确定性 | 同一输入复跑：`presentation.pptx` SHA-256 完全一致（`56ade7203b0bea7705ce45a19e137b29f67ca4f291e9831b4711c9d34c853b2a`），`plan.json` 字节一致，`result.json` 去掉 `hashes.pdf`/`export_log` 后完全一致 |
-| 带示例页模板 | 模板示例页（`MUST NOT APPEAR`）及其备注不出现在输出任何部件；仍为 4 页 + 4 条源备注 |
-| 无工单结构化选择 | 无 `workorder.json`/无 `--plan`：4 页选中 `Opening / Findings / Title Only / Picture with Caption`，`how=structural-similarity`，`score=1.001`，退出码 0、无异常；`total_seconds` 缺省时每页 `seconds=null`（不臆造） |
-| 版式名仅大小写/空白不同 | `"  title   only "` 解析到 `Title Only`，该页 `checks.layout=true`，退出码 0 |
-| 请求版式不存在 | 退出码 3、`status=partial`；第 2 页回退 `Findings`（`how=recipe-missing-fallback`），仅该页 `checks.layout=false`；异常 `Check page 2: layout (requested=NoSuchLayout fallback=Findings)`；可编辑 PPTX 保留 |
-| 占位符降级 | 第 2 页强制 `Title Only`：退出码 3、`partial`；`objects` 记录 `demoted_shape` 与映射后几何，`changes`/`exceptions` 记 `placeholder_demoted: page 2`；降级后的正文文字仍逐字出现在第 2 页 |
-| 中文键名/文件名 | `case.json` 用 `案例ID/任务/输入文件/评标{必填字段}`，文件名 `起始演示稿.pptx/目标模板.pptx/工单.json`，工单键 `起始演示稿/目标模板/总秒数/成功状态值=completed_ok/页[{页码,版式,秒数,来源}]`：退出码 0、`status=completed_ok`、`required_status_source=workorder.成功状态值`，别名 `案例ID/状态/可编辑文件/导出文件/来源` 全部镜像 |
-| 未知契约字段 | 契约要求 `mystery_field`：退出码 3、`partial`，字段保留为 `null`，异常 `Additional contract field requires explicit mapping: mystery_field` |
-| 无渲染器降级 | 置空 `PATH`（找不到 `powershell`/`soffice`）：退出码 3、`partial`，保留 `presentation.pptx`（与有渲染器时字节相同），`export_artifact=null`、`export_engine=null`，4 页 `checks.rendered_text=not_applicable`，仅 1 条 `renderer_unavailable:` 异常，不产生 PDF/PNG；`export_log` 记录 `soffice: not found in PATH` 与 `powerpoint: no powershell to drive PowerPoint COM` |
-| 截断损坏 PPTX | 退出码 2、`failed`、`case_id` 保留、`editable_source/export_artifact=null`，无 traceback，无残余 `presentation.pptx` |
-| 缺起始稿 | 退出码 2、`failed`，异常含 `starting_deck=missing, target_template=found` |
-| `case.json` 非法 JSON | 退出码 2、`failed`、`case_id=unknown`、`editable_source=null` |
-| 空案件且无任何 `.pptx` | 退出码 2、`failed`、`case_id=unknown`、无 traceback |
-| 模拟缺 `lxml`（shadow 包抛 `ImportError`） | 退出码 2、`failed`、`editable_source=null`，`exceptions` 含 `Missing required dependency: lxml; install with pip install "lxml>=5,<7"`，`dependency_check.lxml=missing`，无 traceback |
-| 素材 PDF 页码互证（仅本机有 PyMuPDF 时） | 声明 `paper.pdf#p.1/3/4/5` 四页均 `verified=true`（覆盖率 1.0） |
+| 正常迁移（4:3 → 16:9，0 页模板） | 退出码 0、`status=success`、`export_engine=libreoffice-soffice`、真实 PDF（24,088 字节）+ 4 张预览 PNG；11 个模板母版/版式/主题部件逐字节一致；4 页文字（2/3/13/2 runs）与备注逐字一致；占位符无显式几何/样式/字号/颜色；自由表格/分组 `+dx=1524000` 居中；`presentation.pptx`/`plan.json` 复跑字节一致；`ooxml_validation.ok=true`；`render_check` 4/4 页文本覆盖 |
+| `template_spec.json` | 输出文件 6,009 字节、`schema=template_spec/1`、4 个版式；每个占位符有 `type/idx/role/geometry/font(size_pt)`；`recommended_layouts={cover: Opening, section: Opening, content: Findings, figure: Picture with Caption, title_only: Title Only}`；主题 `major=Times New Roman / minor=Arial / accent1=0B6E4F`；`Opening.shapes` 将 `University Logo` 分类为 `logo`；`content_map.objects[].destination.role` 记录角色 |
+| OOXML 校验（正/负例） | 适配后 `validate_ooxml` 返回 `ok=true, slides=4`；复制产物并删除 `ppt/slides/slide1.xml` 后返回 `ok=false`，`issues` 含 `dangling internal relationships`；结果为 `compliance_checks.ooxml_valid` |
+| 字号/间距阶梯 | 溢出源稿（正文占位符 26 段 + 自由文本框 18pt 长句）退出码 0、`status=success`：第 2 页正文占位符 `18.0→12.1pt`（`font_scale_pct=67, spacing_pct=90, floor_pt=12`，写 `a:normAutofit fontScale=67000 lnSpcReduction=10000`，runs 仍无直接 `sz`）；第 3 页 `Overflow Note` `18.0→12.6pt`（`70%`，`floor_pt=12`）；两页 `checks.text_fit=true`，`fit_actions`/`fit_summary` 落盘；若降到下限仍溢出则 `overflow_remains=true`、`checks.text_fit=false`、异常 `text_overflow_unresolved`（该分支由合成参数控制，本轮实测为全部可解） |
+| 场景 B：论文 PDF + 模板（无起始稿） | 只给 `paper.pdf`（4 页）+ `target-template.pptx`：退出码 0、`status=success`；生成 `starting-draft.pptx`（11,849 字节，4 页）→ `presentation.pptx`（11,786 字节）+ PDF（16,898 字节）；请求版式 `Opening/Findings/Findings/Findings` 全部命中；来源 `paper.pdf#p.1..4`，词元互证 4/4 `verified=true`；页面文字逐字来自论文（含 `Li dendrites grow at 2.5 mA/cm2`、`Open questions remain at 4.5 V`）；模板部件逐字节一致；`plan.starting_deck_generated=true`、`limitations` 记录 `text-only draft`；无绝对宿主路径 |
+| `--verify` 重放 | 同一输入加 `--verify`：`verify_replay={equal:true, stage:adapt, plan_equal:true}`，两次 `presentation.pptx` SHA-256 均为 `5ba3fde6…`（与 `hashes.output` 一致）；`replay_compare` 对哈希/计划不一致返回 `equal=false`（单元调用验证） |
+| 契约别名扩展 | `editable_pptx / export_pdf / page_map / checks / evidence_sources / template_contract` 与规范字段同步镜像；`template_contract.schema=template_spec/1` |
+| 未知必填契约键 | `mystery_field`：退出码 2、`status=failed`，`unmapped_contract_fields=['mystery_field']`，`exceptions` 含 `Additional contract field requires explicit mapping: mystery_field`；已产出的 `editable_source=presentation.pptx` 仍记录 |
+| 既有回归场景（R7 起） | 请求版式缺失 → 第 2 页回退 `Findings`、仅该页 `layout=false`、`partial`/exit 3；强制降级 → `placeholder_demoted` 且文字保留；中文键名/文件名 → `completed_ok`；无渲染器（置空 PATH）→ `partial`、`rendered_text=not_applicable`、仅 1 条 `renderer_unavailable`、不伪造 PDF；截断 PPTX/缺起始稿/坏 JSON/空案件/缺 `lxml` → exit 2、`failed`、无 traceback；`paper.pdf#p.N` 互证；技能目录只读、无 `__pycache__` |
+| 卫生限制 | 10 个文件 ≤ 50；单文件最大 `selftest.py` 91,889 字节 ≤ 500 KB；总计 320.2 KB ≤ 2 MB；全部 UTF-8 文本，无二进制/符号链接 |
 
-## 3. 真实渲染（Windows PowerPoint COM）实测
+## 3. 本轮修复与回归（R8）
 
-除自测外，另用 `python-pptx 1.0.2` 在临时目录造更接近真实演示稿的样例（中文/希腊字母、表格、裁切图片、备注、显式字号/粗体/红字/覆盖几何），跑 `verify.py`：
-
-- **4:3 4 页源稿 → 16:9 模板（含 1 张示例页 + 合成 6 页 `paper.pdf`）**：退出码 0、`status=success`、`export_engine=powerpoint-com`；真实导出 PDF 107–112 KB 并由 PyMuPDF 生成 4 张 960×540 预览；`compliance_checks` 9 项全真；26 个模板母版/版式/主题部件（含 `.rels`）逐字节相同；输出 zip 57 个成员；示例页 `MUST NOT APPEAR` 无泄漏；`hashes.output=93772f0ca276188dd803cb47a946973ae9f66ec79df9491bf274d1a1b1ebb03a`；复跑 `presentation.pptx` SHA 相同，PDF 哈希不同（`2eb18259…`，PowerPoint 写入时间戳，已记入 `limitations`）；声明的 `paper.pdf#p.1` 因该页未覆盖数字 `2026` 保守判 `verified=false coverage=0.667` 并写入该页 `limitations`，`#p.3/#p.4/#p.5` 为 `true`（覆盖率 1.0 / 0.941 / 1.0）。
-- **16:9 源稿 → 4:3 模板**（下采样）：退出码 0、`status=success`；`scale.uniform=0.75, sx=0.75, sy=1.0, offset=[0, 857250]`；自由表格 `box_to=[6000000, 1885950, 2194560, 822960]`，分组 `box_to=[5850000, 3188970, 2743200, 1234440]`，标题占位符继承目标版式几何。修复前该场景下自由表格 `p:xfrm` 不参与缩放（仍留在原始 EMU 坐标），会导致越出 4:3 画布。
-- 预览目视核对（4:3 → 16:9 与 16:9 → 4:3）：标题/正文由目标主题字体渲染（源稿的 18pt 粗体红字、绿色正文覆盖已清除），表格、裁切图片、分组文本框整体居中；`Picture with Caption` 页的图片占位符按目标版式几何放大。
-
-## 4. 修复回归证据
-
-| 修复 | 修复前实测 | 修复后实测 |
+| 修复 | 复现 | 修复后 |
 |-|-|-|
-| `sldIdLst`/`notesMasterIdLst` 未按 schema 顺序插入（0 页模板时追加到 `defaultTextStyle` 之后） | 0 页 16:9 模板适配后 PowerPoint COM 报 `EXPORT_ERR Presentation.SaveAs : PowerPoint 无法保存该文件`，导出失败 | 顺序 `sldMasterIdLst → notesMasterIdLst → sldIdLst → sldSz → notesSz`，PowerPoint 导出成功，`result.json=success` |
-| 自由表格 `graphicFrame` 的 `p:xfrm` 不随缩放/居中移动 | 4:3 → 16:9 预览中表格仍停在 x=0.5in，图片已居中（x≈7.27in）；16:9 → 4:3 时表格越界 | 表格 x 与分组同步偏移；自测与上面两场景断言通过 |
-| 结构相似度版式选择按「源占位符命中目标键的个数」计分（非一对一） | 3 占位符的图片页给 2 槽 `Findings` 打出 1.5 分，高于精确 3 槽 `Picture with Caption` 的 1.0 分，导致正文占位符被降级并 `partial` | 一对一贪心 + 同类型平局项：4 页自动选中 `Opening/Findings/Title Only/Picture with Caption`（各 1.001），退出码 0 |
-| 版式名大小写/空白归一后实际生效，但校验用大小写敏感比较 | 请求 `"  title   only "` 会被判 `checks.layout=false` → 误降 `partial` | 校验同样归一化，该页 `layout=true`、`success` |
-| 契约要求 `sources` 时顶层 `sources` 恒为 `null` | `result.json.sources=null`（`content_map` 内来源齐全却未汇总） | 顶层 `sources=[{page,layout,sources}×4]`，`来源` 别名同步 |
-| 未知必填契约字段静默为 `null` 且仍 `success` | 无异常、`status=success`、字段 `null` | `exceptions` 记 `Additional contract field requires explicit mapping: <name>` 并 `partial`（退出码 3） |
-| 渲染失败异常写作 `(no renderer)`（即使转换器在场但失败） | 文档/异常措辞与 `export_log` 不一致 | 改为 `no PDF export engine succeeded; see export_log`，失败细节由 `export_log` 保留 |
-| `verify.py` 模块导入失败时 `A_NS = P.A_NS` 会抛 `AttributeError` traceback | 仅理论路径（本机未触发） | 导入失败时回退内联命名空间常量，保留结构化 `result.json` 路径 |
+| LibreOffice `stdout tail` 把 `/tmp/...` 绝对路径写进 `result.json.export_log` | R8 开始时跑基线 `selftest.py`：`passed=287 failed=1`，失败断言 `normal: result.json carries no absolute host path`；`result.json` 中出现 `convert /tmp/dbg-…/out/presentation.pptx …` | `export.py` 增加 `_redact_paths()`，把转换器 stdout/stderr 与 COM 错误中的绝对路径替换为 basename；同一断言与全量自测通过（326/0），`result.json` 无 `/tmp`、`C:\` 等宿主路径 |
+| 无起始稿时直接失败、无入口处理论文+模板 | 旧 `choose_decks` 强制要求两份 `.pptx`，`paper.pdf + template` 场景退出 2 | 新增场景 B：自动生成 `starting-draft.pptx` 并记录限制；实测 exit 0/`success` |
+| 未知必填契约键原为 `partial`/exit 3 | 旧断言 `exit 3 + partial` | 改为 `failed`/exit 2 + `unmapped_contract_fields`，与通用范式一致 |
 
-## 5. 目录体检（收尾实测）
+## 4. 未验证的限制（诚实边界）
 
-- 文件：`SKILL.md`、`SUBMISSION.md`、`VALIDATION.md`、`GITHUB_URL.txt`、`selftest.py`、`scripts/{verify,adapt,export,pptxlib,tplmodel}.py`，共 10 个，全部 UTF-8 文本，无二进制、无 `__pycache__`/`.pyc`、无符号链接；单文件 ≤ 62 KB（`verify.py` 最大），总计约 0.26 MB（限值 50 个 / 500 KB / 2 MB）。
+1. **平台 3 个固定案例未运行**，也没有基础 Agent 同输入对照产物，无法给出相对增益数字；`SUBMISSION.md` 的“好效果”仅为本地合成样例实测。
+2. **PowerPoint COM / WPS / Keynote 未在本轮 Linux 环境验证**：本轮真实导出由 LibreOffice 24.2.7.2 完成；Windows 分支与跨渲染器字体替换差异未复测。
+3. **Poppler 回退未触发**：环境里存在 Poppler，但 PyMuPDF 优先成功，`inspect_pdf` 的 Poppler 分支未执行。
+4. **字体环境**：合成样例使用通用字体；跨机器缺字体时的回退、中文缺字与 PDF 字体嵌入失败未覆盖。
+5. **字号/间距阶梯是估计而非像素测量**：按盒宽/盒高、CJK 1em/拉丁 0.52em、1.2em 行高估算；未测真实排版引擎的换行差异、表格单元格内溢出、分组内子文本（当前跳过分组内部）；极端字体宽度可能低估或高估。
+6. **场景 B 只生成纯文本草稿**：不提取/不生成图片、图表与演讲者备注；论文多栏、图注、公式等复杂版式只按行/句切分，页码依赖工单声明或顺序页；无起始稿时的 `slide_count` 若未给出，最多按材料页数生成 10 页。
+7. **模板形态覆盖有限**：未测试多母版、版式内嵌图片/图表、SmartArt/OLE、非等比分组变换、多个同名版式、带宏/加密容器；`template_spec` 对非占位符形状的角色分类基于形状名/标签启发式。
+8. **`--verify` 不一致的端到端路径**：本轮用 `replay_compare` 单元调用验证了哈希/计划不一致的判定；未在真实运行中篡改产物触发整条失败路径。
+9. **规模/耗时**：仅测 4 页合成稿（单次 `verify.py` 约 2–5 秒）；未做 50+ 页大册或批量重复的性能测量。
+10. **`source_verified` 仍是保守词元覆盖率启发式**：短文本或改写标题可能判未确认，不保证等同人工页码。
 
-## 6. 未验证的限制（诚实边界）
+## 主对话最终复核（2026-12-23）
 
-1. **LibreOffice 路径未实测**：本机没有 `soffice`，`export_soffice` 的三级重试（独立 profile → HOME 回退 → ASCII 副本）与 OPC 包体检/`[Content_Types].xml` 自动重建均未在真实 LibreOffice 上触发；Linux/macOS 行为未验证。
-2. **Poppler 回退未实测**：本机无 `pdfinfo`/`pdftotext`/`pdftoppm`，`inspect_pdf` 的 Poppler 分支未执行。
-3. **PowerPoint COM 以外的渲染差异**：本机用 PowerPoint COM 导出 PDF，与 LibreOffice 的字体替换、换行和嵌入字体会不同；跨机器字体缺失时的回退未验证。
-4. **平台 3 个固定案例未运行**，无基础 Agent 同输入对照产物，无法给出相对增益数据；`SUBMISSION.md` 的“好效果”仅为本地合成样例实测。
-5. **模板形态覆盖有限**：未测试多母版模板、模板版式内嵌图片/图表、SmartArt/图表/OLE、非等比分组变换（仅等比 `chOff/chExt` 等分）、母版有多个同名版式、带宏/加密/损坏的容器。
-6. **PowerPoint 兼容性仅抽样**：用 PowerPoint COM 打开并导出验证了 0 页模板、带示例页模板和上述合成稿；未在 PowerPoint 桌面端人工逐页检查版式警告或修复提示，也未在 WPS/Keynote 中打开。
-7. **规模/耗时**：仅测 4 页合成稿（单次运行约 3–13 秒，取决于 COM 启动）；未做 50+ 页大册或重复批量的性能测量。
-8. **`source_verified`**：词元覆盖率启发式对短文本或改写标题会保守判未确认（如 `coverage=0.667`），不保证与人工页码一致；这是有意保守，避免臆造页码。
+- 环境：Linux 沙箱，Python 3.12.4；numpy/scipy/matplotlib/pandas/sympy/python-pptx 1.0.2/PyMuPDF 1.24.14/lxml/reportlab/Pillow/fontTools 已装，LibreOffice 24.2 可用；无网络。
+- 命令：`PYTHONDONTWRITEBYTECODE=1 python -B selftest.py`（在本题目录），退出码 0。
+- 实测：**326 passed, 0 failed, 0 skipped**，耗时约 41 s。
+- 本文件前文如出现「缺依赖/跳过/待复跑」字样，均为子任务沙箱当时的中间状态，以本节完整依赖复核为准。

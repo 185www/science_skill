@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import io
 import json
+import math
 import os
 import posixpath
 import re
@@ -18,6 +19,110 @@ from pptxlib import Lazy, local  # noqa: E402
 SHAPE_L = ('sp', 'pic', 'grpSp', 'graphicFrame', 'cxnSp', 'contentPart')
 RPR_KEEP_ATTRS = ('lang', 'altLang', 'baseline', 'err', 'noProof')
 RPR_KEEP_CHILDREN = ('hlinkClick', 'hlinkMouseOver')
+
+# Readability floor ladder: shrink font in these steps when estimated text
+# height exceeds the inherited/placed box; never below the per-role floor.
+FIT_STEP_LADDER = (100, 90, 80, 70)
+SPACING_LADDER = (100, 90, 80)
+FIT_FLOOR_PT = {'title': 20.0, 'ctrTitle': 20.0, 'subTitle': 14.0,
+                'body': 12.0, 'figure': 12.0, 'other': 10.0}
+_CJK_CHAR = re.compile(r'[\u3000-\u303f\u3400-\u9fff\uff00-\uffef]')
+
+
+def _role_floor(role):
+    return FIT_FLOOR_PT.get(role, FIT_FLOOR_PT['other'])
+
+
+def _para_text(p):
+    return ''.join((t.text or '') for t in p.iter()
+                   if isinstance(t.tag, str) and local(t.tag) == 't')
+
+
+def _text_height_pt(paras, box, base_pt, scale_pct, spacing_pct, wrap_none):
+    """Conservative estimated text height in points for a shape box. CJK
+    glyphs count as 1.0 em, Latin/other glyphs as 0.52 em; line height 1.2em."""
+    try:
+        width_pt = max(1.0, (int(box[2]) - 182880) / 12700.0)
+        height_pt = max(1.0, (int(box[3]) - 91440) / 12700.0)
+    except Exception:
+        return 0.0, 0.0
+    size = base_pt * scale_pct / 100.0
+    total = 0.0
+    for text in paras:
+        if not text:
+            total += size * 1.2 * spacing_pct / 100.0
+            continue
+        ems = sum(1.0 if _CJK_CHAR.match(ch) else 0.52 for ch in text)
+        ems *= size
+        lines = 1 if wrap_none else max(1, int(math.ceil(ems / width_pt)))
+        total += lines * size * 1.2 * spacing_pct / 100.0
+    return total, height_pt
+
+
+def _set_norm_autofit(el, scale_pct, spacing_pct):
+    """Apply standard PowerPoint shrink-on-overflow (no direct run formatting,
+    so layout/theme inheritance is retained)."""
+    tx = None
+    for c in el:
+        if isinstance(c.tag, str) and local(c.tag) == 'txBody':
+            tx = c
+            break
+    if tx is None:
+        return False
+    body_pr = None
+    for c in tx:
+        if isinstance(c.tag, str) and local(c.tag) == 'bodyPr':
+            body_pr = c
+            break
+    if body_pr is None:
+        body_pr = P.el('{%s}bodyPr' % P.A_NS)
+        tx.insert(0, body_pr)
+    for c in list(body_pr):
+        if isinstance(c.tag, str) and local(c.tag) in ('normAutofit', 'spAutoFit', 'noAutofit'):
+            body_pr.remove(c)
+    attrs = {'fontScale': str(int(round(scale_pct * 1000)))}
+    if spacing_pct < 100:
+        attrs['lnSpcReduction'] = str(int(round((100 - spacing_pct) * 1000)))
+    P.sub(body_pr, '{%s}normAutofit' % P.A_NS, attrs)
+    return True
+
+
+def _set_free_font_scale(el, scale_pct, spacing_pct, base_pt):
+    for r in el.iter('{%s}r' % P.A_NS):
+        if not isinstance(r.tag, str):
+            continue
+        rpr = None
+        for c in r:
+            if isinstance(c.tag, str) and local(c.tag) == 'rPr':
+                rpr = c
+                break
+        if rpr is None:
+            rpr = P.el('{%s}rPr' % P.A_NS, {'lang': 'en-US'})
+            r.insert(0, rpr)
+        try:
+            cur = int(rpr.get('sz') or round(base_pt * 100))
+        except Exception:
+            cur = int(round(base_pt * 100))
+        rpr.set('sz', str(max(100, int(round(cur * scale_pct / 100.0)))))
+    if spacing_pct < 100:
+        for p in el.iter('{%s}p' % P.A_NS):
+            if not isinstance(p.tag, str):
+                continue
+            ppr = None
+            for c in p:
+                if isinstance(c.tag, str) and local(c.tag) == 'pPr':
+                    ppr = c
+                    break
+            if ppr is None:
+                ppr = P.el('{%s}pPr' % P.A_NS)
+                p.insert(0, ppr)
+            for c in list(ppr):
+                if isinstance(c.tag, str) and local(c.tag) == 'lnSpc':
+                    ppr.remove(c)
+            ln = P.el('{%s}lnSpc' % P.A_NS)
+            P.sub(ln, '{%s}spcPct' % P.A_NS,
+                  {'val': str(int(round(spacing_pct * 1000)))})
+            ppr.insert(0, ln)
 
 def reset_placeholder_formatting(el):
     """Clear direct visual overrides so layout/master styles and geometry apply. Keeps text (including runs, fields, breaks and hyperlinks), paragraph lev..."""
@@ -522,7 +627,10 @@ class Adapter(object):
             rec = {'page': page, 'src_slide_id': sdesc['id'], 'dst_slide_id': None,
                    'layout': lm.name, 'layout_part': layout_part, 'layout_master': lm.master,
                    'layout_selection': lsel, 'status': 'ok',
-                   'warnings': warnings, 'stripped_styles': meta.get('stripped_styles', 0)}
+                   'warnings': warnings, 'stripped_styles': meta.get('stripped_styles', 0),
+                   'fit_actions': meta.get('fit_actions', []),
+                   'fit_summary': meta.get('fit_summary', {}),
+                   'text_fit': meta.get('text_fit', True)}
             self._last_record_container = rec
             rec['objects'] = self._collect_records
             report['pages'].append(rec)
@@ -699,6 +807,14 @@ class Adapter(object):
             meta['warnings'].append('Unmatched placeholder demoted to free shape; inspect position')
         if any(o.get('no_geometry') for o in objects):
             meta['warnings'].append('A free object had no explicit geometry; inspect visibility')
+        fit_actions, fit_summary = self._apply_text_fit(new_tree, lm)
+        meta['fit_actions'] = fit_actions
+        meta['fit_summary'] = fit_summary
+        meta['text_fit'] = fit_summary.get('unresolved', 0) == 0
+        if not meta['text_fit']:
+            meta['warnings'].append(
+                'Text still overflows at the readability floor on %d shape(s); '
+                'inspect the rendered page' % fit_summary.get('unresolved', 0))
         # notes: re-create a notesSlide with verbatim text
         P.ensure_id_unique(dst_slide)
         notes_part = self._copy_notes(src_slide_part, fresh, sxm)
@@ -763,6 +879,7 @@ class Adapter(object):
             style_reset = reset_placeholder_formatting(new_el)
         box, origin = lm.effective_box(dst_key)
         arec['destination'] = {'kind': 'placeholder', 'type': dst_key[0], 'idx': dst_key[1],
+                               'role': T.role_of(dst_key[0]),
                                'layout_name': lm.name,
                                'layout_placeholder': '%s (%s)' % (
                                    lm.layout_cache[dst_key].name,
@@ -812,6 +929,105 @@ class Adapter(object):
                                'has_xfrm': b is not None}
             if src_crop:
                 arec['destination']['cropped_at_source'] = True
+    def _apply_text_fit(self, tree, lm):
+        """Estimate text overflow per text shape and apply the readability
+        ladder. Placeholders get standard normAutofit fontScale (inheritance
+        kept, no direct run formatting); free shapes get explicit run sizes.
+        Every adjustment is recorded so a reviewer can see from/to sizes,
+        spacing, floor and any overflow that remains at the floor."""
+        actions = []
+        counts = {'objects': 0, 'adjusted': 0, 'unresolved': 0}
+        for el in P.shape_elements(tree):
+            if local(el.tag) != 'sp':
+                continue
+            tx = None
+            for c in el:
+                if isinstance(c.tag, str) and local(c.tag) == 'txBody':
+                    tx = c
+                    break
+            if tx is None:
+                continue
+            paras, sizes = [], []
+            for p in tx:
+                if not isinstance(p.tag, str) or local(p.tag) != 'p':
+                    continue
+                paras.append(_para_text(p))
+                for rpr in p.iter():
+                    if not isinstance(rpr.tag, str) or local(rpr.tag) != 'rPr':
+                        continue
+                    try:
+                        if rpr.get('sz'):
+                            sizes.append(int(rpr.get('sz')) / 100.0)
+                    except Exception:
+                        pass
+            if not any(paras):
+                continue
+            counts['objects'] += 1
+            name = P.shape_name(el)
+            key = T.ph_key(el)
+            placeholder = key is not None
+            if placeholder:
+                role = T.role_of(key[0])
+                default_pt = lm.placeholder_size(key) / 100.0
+                box, _origin = lm.effective_box(key)
+            else:
+                role = 'body'
+                default_pt = 18.0
+                box = T.xfrm_box(el)
+            base_pt = max(sizes) if sizes else default_pt
+            if box is None:
+                actions.append({'shape': name, 'role': role, 'action': 'no_geometry'})
+                continue
+            wrap_none = False
+            for c in tx:
+                if isinstance(c.tag, str) and local(c.tag) == 'bodyPr':
+                    wrap_none = (c.get('wrap') or '').lower() == 'none'
+                    break
+            est0, height_pt = _text_height_pt(paras, box, base_pt, 100, 100, wrap_none)
+            if est0 <= height_pt * 1.02:
+                continue
+            floor_pt = _role_floor(role)
+            min_scale = 100
+            if base_pt > floor_pt:
+                min_scale = max(10, int(math.ceil(floor_pt / base_pt * 100.0)))
+            ladder = [s for s in FIT_STEP_LADDER if s >= min_scale] or [min_scale]
+            chosen_scale, chosen_spacing, remains = None, 100, True
+            for s in ladder:
+                est, _h = _text_height_pt(paras, box, base_pt, s, 100, wrap_none)
+                if est <= height_pt * 1.02:
+                    chosen_scale, chosen_spacing, remains = s, 100, False
+                    break
+            if chosen_scale is None:
+                for sp in SPACING_LADDER:
+                    est, _h = _text_height_pt(paras, box, base_pt, min_scale, sp, wrap_none)
+                    if est <= height_pt * 1.02:
+                        chosen_scale, chosen_spacing, remains = min_scale, sp, False
+                        break
+            if chosen_scale is None:
+                chosen_scale, chosen_spacing, remains = min_scale, SPACING_LADDER[-1], True
+            if placeholder:
+                _set_norm_autofit(el, chosen_scale, chosen_spacing)
+            else:
+                _set_free_font_scale(el, chosen_scale, chosen_spacing, base_pt)
+            est_final, _h = _text_height_pt(paras, box, base_pt, chosen_scale,
+                                            chosen_spacing, wrap_none)
+            action = 'font_scale' if chosen_spacing == 100 else 'font_scale+spacing_reduced'
+            actions.append({
+                'shape': name, 'role': role, 'action': action,
+                'from_pt': round(base_pt, 1),
+                'to_pt': round(base_pt * chosen_scale / 100.0, 1),
+                'font_scale_pct': chosen_scale,
+                'spacing_pct': chosen_spacing,
+                'floor_pt': floor_pt,
+                'estimated_height_pt': round(est_final, 1),
+                'box_height_pt': round(height_pt, 1),
+                'overflow_remains': remains,
+            })
+            counts['adjusted'] += 1
+            if remains:
+                counts['unresolved'] += 1
+        return actions, counts
+
     def _remap_group_ids(self, grp_el):
         # after the group is appended to the new tree, ids are checked globally
         return

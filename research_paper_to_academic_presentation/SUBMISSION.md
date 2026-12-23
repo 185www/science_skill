@@ -3,7 +3,7 @@
 输入论文 PDF、固定目标 PPTX 模板与工单（`/input/case.json` + `/input/task.md`），输出可在模板里直接放映、
 可逐页编辑的学术汇报 `presentation.pptx`、真实导出 PDF/PNG（需 LibreOffice）与逐页证据映射
 `result.json`。`science_skill/research_paper_to_academic_presentation/` 内全部为 UTF-8 文本：`SKILL.md`、`SUBMISSION.md`、`VALIDATION.md`、
-`GITHUB_URL.txt`、`selftest.py`、`scripts/` 五个脚本。
+`GITHUB_URL.txt`、`selftest.py`、`scripts/` 六个脚本（含 R8 新增 `deck_check.py`）。
 
 ## 好任务
 
@@ -76,6 +76,29 @@ python $SKILL/scripts/deck_to_json.py /app/output/presentation.pptx --result /ap
     时间戳），复跑相同；无 `soffice` 时 `render.py` exit 1、`render_unavailable`、`status=partial`、
     `export_artifact=""`，不伪造 PDF；损坏/空/加密 PDF、坏工单、坏 plan、缺失模板、缺依赖、`inspect` 坏文件
     都以 JSON 说明 + 非零退出码返回，不抛 traceback。
+11. **Action title + ghost deck（R8）**：`deck_check.py` 把每页标题分为 `action` / `evidence_label` /
+    `nominal` / `topic` / `topic_prefixed` / `empty`，列出 `topic_titles`、`weak_titles` 和只读标题的
+    `story_titles`；`story_ok` 要求无纯主题标题且 claim/evidence 标题过半，`strict_ok` 另拒主题前缀。
+    每次运行写 `deck_check.json`（含 `result.json.deck_check`）；`paper_ppt.py check-deck` / `--check-deck`
+    可单独复核任意 deck；`--strict-titles` 把标题问题升级为 `TITLE_NOT_ACTION` 异常。
+12. **改后即校验 OOXML（R8）**：每次 `prs.save()`（全部 slide XML 写完）后调用 `validate_ooxml()`：
+    zip 完整性、必需部件、所有 XML 可解析、`[Content_Types].xml` 覆盖全部部件、内部 rels 目标存在、
+    slide 的 `r:id`/`r:embed` 可解析、`cNvPr` shape id 在 slide/layout/master 内唯一、`sldIdLst`
+    id 唯一递增且与 slide 部件顺序一致；报告写入 `ooxml_check` / `compliance_checks.ooxml_*`，
+    失败报 `OOXML_INVALID`。（修复了 sldId 误取无命名空间 `id` 而非 `r:id` 的假阳性。）
+13. **逐页证据链（R8）**：`evidence_map.json` 与 `result.json.evidence_map` 为每条 claim 记录
+    `slide`/`role`/`point`/`source_page`/逐字 `quote`/图表编号/`quote_on_cited_page`/`status`
+    （`verified|unverified`）/`found_on_page`；摘要含 points/verified/unverified/all_verified，
+    不匹配不会静默升级。
+14. **占位溢出策略（R8）**：`fit_size_report()` 估算折行，先缩字号（下限 12 pt），再在工单页数预算有空位时
+    按 `split_text_chunks()` 拆成 `(cont.)` 续页（`SLIDE_SPLIT_FOR_FIT`），记录每页
+    `fit_action`/`font_pt`/`estimated_lines`；12 pt 仍溢出报 `TEXT_OVERFLOW_AT_MIN_PT` 并降为 `partial`。
+15. **可复现与版本记录（R8）**：`--verify` 在临时目录重放同一输入，比对 deck 哈希、`content_map`、
+    `evidence_map`、`deck_check`、`ooxml_check`、契约字段与其余确定性键，不一致改
+    `status=failed`、`stage=verify`（`VERIFY_MISMATCH`，exit 1）；`version_record` 记录脚本 SHA-256、
+    输入 PDF/模板/工单 SHA-256、deck 哈希与 skill/schema 版本。`output_contract` 中 `"required": true`
+    或 `output_contract_required` 列出的必填键无法映射时 `failed` + `UNMAPPED_CONTRACT_FIELD`、exit 2
+    （不再静默填空）；运行前先落 `partial` 骨架，崩溃仍留有可读 `result.json`。
 
 ### 输出
 
@@ -93,10 +116,18 @@ python $SKILL/scripts/deck_to_json.py /app/output/presentation.pptx --result /ap
 
 ## 好效果（本地合成验证，不代表平台分数）
 
-以下全部来自本机真实运行（`PYTHONDONTWRITEBYTECODE=1 python science_skill/research_paper_to_academic_presentation/selftest.py`）：**111 项断言全部通过
+R7 基线（2026-12-17，Windows 本机，`PYTHONDONTWRITEBYTECODE=1 python selftest.py`）：**111 项断言全部通过
 （111 passed / 0 failed），exit 0，约 60 s**；样例全部由 `selftest.py` 在 `tempfile` 里合成（2 页英文论文
 PDF、2 页中文论文 PDF、画线网格表 PDF、补充材料+空页变体、9 个版式全部改名的模板 PPTX），**skill 目录
 零写入**（文件哈希前后一致、无 `__pycache__`）。细节表格见 `VALIDATION.md`。
+
+R8（2026-12-23）在无 PyMuPDF/python-pptx 的容器中实测：`selftest.py` 仍返回 **exit 0**，运行了
+**47 项无依赖断言（47 passed / 0 failed，约 1.4–1.9 s）**（OOXML 结构 8 项、action title/ghost deck 8 项、
+字号/拆分 6 项、契约映射 8 项、证据映射/复跑比对/版本记录/旁路文件 7 项、目录体检/树不变 10 项）；集成组
+（auto-en/zh、deck_to_json、determinism、render、plan、failures、variants、inspect 共 9 组）因
+`No module named 'pymupdf'` 被标记 `SKIPPED`，**未在本容器复跑**（有依赖环境下完整 selftest 预计执行约
+165 项：162 个 check 调用点 + 循环展开 3 项）；R8 新增的集成断言需在有依赖的环境复跑
+（见 `VALIDATION.md`「未验证的限制」）。
 
 - **英文自动模式**：exit 0，`status=success`，`exceptions=[]`；5 页角色 `opening/findings/result_table/
   figure/closing`；秒数 `[65,60,79,38,58]` 合计 300；来源页 `[1,1,2,2,2]` 全部 `quote_on_cited_page=true`；
@@ -161,3 +192,33 @@ PDF、2 页中文论文 PDF、画线网格表 PDF、补充材料+空页变体、
 7. 新增 `selftest.py`（111 项断言，tempfile 合成，skill 目录零写入）与 `VALIDATION.md`（命令、实测数字、
    未验证限制）；无 `__pycache__`/二进制进入提交目录（脚本自身 `sys.dont_write_bytecode = True` +
    子进程 `PYTHONDONTWRITEBYTECODE=1`，实测不带环境变量运行亦不产生字节码）。
+
+## 版本变更（R8，相对 R7，2026-12-23）
+
+依据 `docs/github_research_round2.md` 第 7 节，落地 5 类做法，只改本目录：
+
+1. **Action title + ghost deck**（新增 `scripts/deck_check.py`，纯标准库）：标题按
+   `action / evidence_label / nominal / topic / topic_prefixed / empty` 分类；ghost-deck 测试只读标题序列
+   输出 `story_titles`、`topic_titles`、`weak_titles`、`counts`、`story_ok`、`strict_ok`；每次运行自动写
+   `deck_check.json` 与 `result.json.deck_check`；新增 `paper_ppt.py check-deck --pptx ...`（及
+   `--check-deck` 等价调用）和主流程 `--strict-titles`（升级为 `TITLE_NOT_ACTION`）。
+2. **改后即校验 OOXML**：`deck_build.validate_ooxml()` 在每次 `prs.save()` 后运行，覆盖 zip、必需部件、
+   XML、content types、rels 目标、`r:id`/`r:embed`、shape id 唯一、`sldIdLst` 顺序；结果写入
+   `ooxml_check` 与 `compliance_checks.ooxml_*`，失败报 `OOXML_INVALID`。修复了旧校验把 `sldId` 的无命名
+   空间 `id="256"` 当成 `r:id` 的 bug（会让所有真实 deck 误报 `SLDID_REL_MISSING`）。
+3. **逐页证据链**：`evidence_map` / `evidence_map.json` 每条 claim 带 PDF 页号、逐字引句、图表编号、
+   `quote_on_cited_page`、`status=verified|unverified`、`found_on_page` 与 summary；`content_map` 的
+   claim/source 同步加 `verbatim_quote`/`status`。
+4. **占位溢出策略**：`fit_size_report()` 已在 auto 模式使用，R8 在 plan 模式也使用并记录
+   `fit_action`/`font_pt`/`estimated_lines` 到 `content_map[].fit` 与 `compliance_checks.fit_actions`；
+   新增 `split_overflow_specs()`：12 pt 仍溢出且工单页数预算有空位时拆成 `(cont.)` 续页并重分秒数
+   （`SLIDE_SPLIT_FOR_FIT`），无空位则保留并报 `TEXT_OVERFLOW_AT_MIN_PT`。
+5. **`--verify` / 契约必填 / 先落 partial / 版本记录**：`--verify` 重放同输入并比对全部确定性键，
+   不一致 `status=failed`、`stage=verify`、`VERIFY_MISMATCH`；`output_contract` 支持
+   `"required": true` 与 `output_contract_required`，无法映射时 `UNMAPPED_CONTRACT_FIELD` + exit 2；
+   `contract_report` 记录每个字段的映射方式；运行开始先写 `status=partial, stage=started` 骨架；
+   `version_record` 记录脚本/输入/产物 SHA-256。
+6. `selftest.py`：新增 `t_pure()` 47 项无依赖断言，并在 `inspect` 等集成组上补 R8 断言
+   （OOXML ok、ghost deck、evidence_map、fit_action、sidecars、version_record、strict-titles、verify、
+   overflow 拆分/标记、check-deck CLI）；原 111 项集成断言保留。缺依赖时不再整体退出：先跑无依赖组、
+   打印 `SKIPPED ... skipped-groups` 后仍以 rc=0 结束（有失败仍 rc=1）。

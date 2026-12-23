@@ -26,17 +26,31 @@ except ImportError as exc:  # the only third-party dependency
     print('Pillow >= 9.2 is required (python -m pip install Pillow): %s' % exc, file=sys.stderr)
     sys.exit(2)
 
-from font_resolve import resolve, FontNotFound, default_index
+from font_resolve import resolve, FontNotFound, default_index, coverage
 
 IMAGE_EXTS = ('.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp', '.webp')
 FIGURE_KEYS = ('figure', 'figure_png', 'output_figure', 'updated_figure', 'edited_figure', 'result_figure',
                'figure_image', 'figure_file', 'figure_path', 'image', 'output_image', 'result_image')
 LABEL_KEYS = ('labels_check', 'label_check', 'labels_audit', 'label_audit', 'labels_report', 'label_report',
               'audit', 'labels', 'labels_log')
+# Language key aliases accepted in terms rows (canonical zh/en always win).
+ZH_KEYS = ('zh', 'zh_cn', 'zh_hans', 'zh_text', 'cn', 'chinese',
+           '中文', '中文文本', '中文译文', '汉语')
+EN_KEYS = ('en', 'en_us', 'en_gb', 'en_text', 'english',
+           '英文', '英文文本', '英文译文', '英语')
+LANG_VALUES = {
+    'zh': 'zh', 'zh_cn': 'zh', 'zh_hans': 'zh', 'cn': 'zh', 'chinese': 'zh', '中文': 'zh', '汉语': 'zh',
+    'en': 'en', 'en_us': 'en', 'en_gb': 'en', 'english': 'en', '英文': 'en', '英语': 'en',
+    'bilingual': 'bilingual', 'bi': 'bilingual', '双语': 'bilingual',
+}
 
 
 class LabelIssue(ValueError):
     """A per-label problem: the label is kept unchanged and reported as pending."""
+
+    def __init__(self, message, glyph_coverage=None):
+        super().__init__(message)
+        self.glyph_coverage = glyph_coverage
 
 
 def require(ok, why):
@@ -529,33 +543,88 @@ def load_mask(t, inp, size):
         return im.convert('L').point(lambda v: 255 if v >= 128 else 0)
 
 
+def norm_key(key):
+    return str(key).strip().lower().replace('-', '_').replace(' ', '_')
+
+
+def normalize_lang(value):
+    if not isinstance(value, str):
+        return value
+    return LANG_VALUES.get(norm_key(value), value.strip().lower())
+
+
+def pick_lang_text(t, lang):
+    """Return (value, key, found) for zh/en; canonical zh/en win over aliases."""
+    if lang in t:
+        return t.get(lang), lang, True
+    aliases = {norm_key(k) for k in (ZH_KEYS if lang == 'zh' else EN_KEYS)}
+    for key in t:
+        if norm_key(key) in aliases:
+            return t.get(key), key, True
+    return None, None, False
+
+
+def _clean_text(s):
+    return s.replace('\r\n', '\n').replace('\r', '\n').replace('\t', ' ')
+
+
 def approved(t):
     tid = t.get('id', '?')
-    lang = t.get('lang', '')
+    lang = normalize_lang(t.get('lang', ''))
     if 'to' in t:
         s = t['to']
     elif lang == 'bilingual':
-        need = [k for k in ('zh', 'en') if k not in t]
+        zh_val, zh_key, has_zh = pick_lang_text(t, 'zh')
+        en_val, en_key, has_en = pick_lang_text(t, 'en')
+        need = [k for k, has in (('zh', has_zh), ('en', has_en)) if not has]
         require(not need, 'label %s: bilingual target needs both zh and en (missing %s)' % (tid, ', '.join(need)))
-        require(isinstance(t['zh'], str) and isinstance(t['en'], str), 'label %s: zh/en must be strings' % tid)
-        s = t['zh'] + '\n' + t['en']
+        require(isinstance(zh_val, str) and isinstance(en_val, str), 'label %s: zh/en must be strings' % tid)
+        blanks = [k for k, v in (('zh', zh_val), ('en', en_val)) if not v.strip()]
+        if blanks:
+            raise LabelIssue('label %s: bilingual target is missing %s text (empty value); '
+                             'target language not guessed, label kept unchanged' % (tid, ', '.join(blanks)))
+        s = zh_val + '\n' + en_val
+    elif lang in ('zh', 'en'):
+        val, key, found = pick_lang_text(t, lang)
+        require(found, 'label %s: approved %s text missing (no "%s" key)' % (tid, lang, lang))
+        s = val
     else:
-        require(lang in ('zh', 'en'), 'label %s: missing language or approved target (need "to", or "lang" with zh/en)' % tid)
-        require(lang in t, 'label %s: approved %s text missing (no "%s" key)' % (tid, lang, lang))
-        s = t[lang]
+        zh_val, zh_key, has_zh = pick_lang_text(t, 'zh')
+        en_val, en_key, has_en = pick_lang_text(t, 'en')
+        if has_zh and has_en:
+            require(isinstance(zh_val, str) and isinstance(en_val, str), 'label %s: zh/en must be strings' % tid)
+            blanks = [k for k, v in (('zh', zh_val), ('en', en_val)) if not v.strip()]
+            if blanks:
+                raise LabelIssue('label %s: language field %s is empty and no lang is given; '
+                                 'target language not guessed, label kept unchanged' % (tid, ', '.join(blanks)))
+            s = zh_val + '\n' + en_val
+            lang = 'bilingual'
+        elif has_zh or has_en:
+            val = zh_val if has_zh else en_val
+            if isinstance(val, str) and val.strip():
+                which = 'zh' if has_zh else 'en'
+                raise LabelIssue('label %s: only %s text is supplied and no lang is given; '
+                                 'target language version (zh/en/bilingual) is not specified, '
+                                 'label kept unchanged' % (tid, which))
+            require(False, 'label %s: missing language or approved target (need "to", or "lang" with zh/en)' % tid)
+        else:
+            require(False, 'label %s: missing language or approved target (need "to", or "lang" with zh/en)' % tid)
     require(isinstance(s, str) and (s.strip() or (s == '' and t.get('allow_empty') is True)),
             'label %s: blank target requires explicit deletion (allow_empty=true and an explicit delete instruction)' % tid)
-    s = s.replace('\r\n', '\n').replace('\r', '\n').replace('\t', ' ')
+    s = _clean_text(s)
     if s and lang == 'bilingual':
         require(re.search('[\u3400-\u9fff]', s) and re.search('[a-zA-Z]', s),
                 'label %s: bilingual target needs Chinese and English text' % tid)
         for k in ('zh', 'en'):
-            if k in t:
-                require(isinstance(t[k], str) and t[k].replace('\r\n', '\n').replace('\r', '\n').replace('\t', ' ') in s,
+            val, key, found = pick_lang_text(t, k)
+            if found:
+                require(isinstance(val, str) and _clean_text(val) in s,
                         'label %s: target is missing approved %s' % (tid, k))
-    if lang in ('zh', 'en') and lang in t:
-        require(s == str(t[lang]).replace('\r\n', '\n').replace('\r', '\n').replace('\t', ' '),
-                'label %s: target differs from approved %s' % (tid, lang))
+    if lang in ('zh', 'en'):
+        val, key, found = pick_lang_text(t, lang)
+        if found:
+            require(s == str(val).replace('\r\n', '\n').replace('\r', '\n').replace('\t', ' '),
+                    'label %s: target differs from approved %s' % (tid, lang))
     if lang == 'en':
         require(not re.search('[\u3400-\u9fff]', s), 'label %s: unexpected Chinese text in an en target' % tid)
     return s
@@ -641,12 +710,44 @@ def glyph_warnings(orig, base):
     return warns
 
 
+def empty_coverage(method='not_applicable'):
+    return {'required': [], 'font': None, 'font_index': None, 'missing': [],
+            'method': method, 'fonttools': None, 'note': None}
+
+
+def _cp_sort(cp):
+    try:
+        return int(str(cp)[2:], 16)
+    except (TypeError, ValueError):
+        return 0
+
+
+def coverage_summary(rows):
+    """Audit-level union of the per-row glyph_coverage records."""
+    recs = [r.get('glyph_coverage') for r in rows if isinstance(r.get('glyph_coverage'), dict)]
+    checked = [c for c in recs if c.get('method') in ('cmap', 'pillow_probe')]
+    required = sorted({cp for c in recs for cp in (c.get('required') or [])}, key=_cp_sort)
+    missing = sorted({cp for c in recs for cp in (c.get('missing') or [])}, key=_cp_sort)
+    fonts = sorted({(str(c.get('font') or ''), c.get('font_index'))
+                    for c in recs if c.get('font')},
+                   key=lambda x: (x[0], -1 if x[1] is None else x[1]))
+    ft = [c.get('fonttools') for c in checked if c.get('fonttools') is not None]
+    return {'labels_checked': len(checked),
+            'required_codepoints': required,
+            'missing_codepoints': missing,
+            'fonts': [{'font': f, 'font_index': i} for f, i in fonts],
+            'methods': sorted({c.get('method') for c in recs if c.get('method')}),
+            'fonttools_available': any(ft) if ft else None}
+
+
 def compose_label(t, box, src, clean, rules, inp):
     """Render one approved label inside its box.
 
     Returns (row, roi).  Raises LabelIssue for per-label problems (missing glyph,
     text does not fit, mask would cut the text, invisible ink, overflow) and
     ValueError/FontNotFound for configuration errors (bad font, missing mask).
+    Every rendered row carries ``glyph_coverage`` (required codepoints, resolved
+    font, missing codepoints, inspection method).
     """
     tid = t.get('id', '?')
     text = approved(t)
@@ -670,50 +771,61 @@ def compose_label(t, box, src, clean, rules, inp):
     warns = list(bg_warn)
     if mask is None and tile is None:
         warns.extend(glyph_warnings(orig_l, base_l))
-    layer = None; n = None; plan = []; anchor = None; font = None; index = None
-    if text:
-        require(isinstance(cfg.get('font'), str) and cfg['font'].strip(),
-                'label %s: font rules need a "font" file name' % tid)
-        local = inp / cfg['font']
-        if local.is_file() and inp.resolve() in local.resolve().parents:
-            font = str(local)
-        else:
-            font = resolve(cfg['font'])
-        index = default_index(font, text, cfg.get('font_index'))
-        angle = int(cfg.get('rotation', 0) or 0)
-        if angle:
-            n, plan, layer_l, anchor = rotated_layer(text, font, index, cfg, sw, sh, old_box=old_box)
-        else:
-            n, plan, anchor = layout(text, font, index, cfg, sw, sh, old_box=old_box, source=t.get('from'))
-            layer_l = draw_plan(Image.new('RGBA', (sw, sh), (0, 0, 0, 0)), plan, cfg,
-                                ImageFont.truetype(font, n, index=index))
-        if sub != (0, 0, orig.width, orig.height):
-            layer = Image.new('RGBA', orig.size, (0, 0, 0, 0))
-            layer.paste(layer_l, (sx, sy))
-        else:
-            layer = layer_l
+    layer = None; n = None; plan = []; anchor = None; font = None; index = None; cov = None
+    try:
+        if text:
+            require(isinstance(cfg.get('font'), str) and cfg['font'].strip(),
+                    'label %s: font rules need a "font" file name' % tid)
+            local = inp / cfg['font']
+            if local.is_file() and inp.resolve() in local.resolve().parents:
+                font = str(local)
+            else:
+                font = resolve(cfg['font'])
+            index = default_index(font, text, cfg.get('font_index'))
+            cov = coverage(font, index, text)
+            if cov.get('missing'):
+                raise LabelIssue('missing glyph %s (choose a font that covers it)' % cov['missing'][0],
+                                 glyph_coverage=cov)
+            angle = int(cfg.get('rotation', 0) or 0)
+            if angle:
+                n, plan, layer_l, anchor = rotated_layer(text, font, index, cfg, sw, sh, old_box=old_box)
+            else:
+                n, plan, anchor = layout(text, font, index, cfg, sw, sh, old_box=old_box,
+                                         source=t.get('from'))
+                layer_l = draw_plan(Image.new('RGBA', (sw, sh), (0, 0, 0, 0)), plan, cfg,
+                                    ImageFont.truetype(font, n, index=index))
+            if sub != (0, 0, orig.width, orig.height):
+                layer = Image.new('RGBA', orig.size, (0, 0, 0, 0))
+                layer.paste(layer_l, (sx, sy))
+            else:
+                layer = layer_l
+            if mask is not None:
+                soft(ImageChops.subtract(layer.getchannel('A'), mask).getbbox() is None,
+                     'mask would cut the approved text')
+        roi = base.copy()
+        if layer is not None:
+            roi = Image.alpha_composite(base, layer)
         if mask is not None:
-            soft(ImageChops.subtract(layer.getchannel('A'), mask).getbbox() is None,
-                 'mask would cut the approved text')
-    roi = base.copy()
-    if layer is not None:
-        roi = Image.alpha_composite(base, layer)
-    if mask is not None:
-        roi = Image.composite(roi, orig, mask)
-    changed = pixels(roi.crop(subbox), base_l)
-    if mask is not None:
-        changed = ImageChops.multiply(changed, mask.crop(subbox))
-    ink = changed.getbbox()
-    soft(not text or ink, 'invisible ink: text colour equals the background')
-    padx, pady = effective_padding(cfg, old_box, sw, sh)
-    if ink:
-        soft(ink[0] >= padx and ink[1] >= pady and ink[2] <= sw - padx and ink[3] <= sh - pady,
-             'ink overflow: rendered text touches the box border')
-    ink_box = [ink[0] + sx, ink[1] + sy, ink[2] + sx, ink[3] + sy] if ink else None
+            roi = Image.composite(roi, orig, mask)
+        changed = pixels(roi.crop(subbox), base_l)
+        if mask is not None:
+            changed = ImageChops.multiply(changed, mask.crop(subbox))
+        ink = changed.getbbox()
+        soft(not text or ink, 'invisible ink: text colour equals the background')
+        padx, pady = effective_padding(cfg, old_box, sw, sh)
+        if ink:
+            soft(ink[0] >= padx and ink[1] >= pady and ink[2] <= sw - padx and ink[3] <= sh - pady,
+                 'ink overflow: rendered text touches the box border')
+        ink_box = [ink[0] + sx, ink[1] + sy, ink[2] + sx, ink[3] + sy] if ink else None
+    except LabelIssue as exc:
+        if getattr(exc, 'glyph_coverage', None) is None:
+            exc.glyph_coverage = cov
+        raise
     row = dict(t, to=text, operation='replace' if text else 'delete', pending=False, reason=None,
                font_size=None if not text else n,
                font_file=Path(font).name if font else None,
                font_index=None if not text else index,
+               glyph_coverage=cov if text else empty_coverage(),
                lines=plan, ink_box=ink_box, alignment=anchor,
                masked=mask is not None, warnings=list(dict.fromkeys(warns)),
                codepoints=['U+%04X' % ord(c) for c in text],
@@ -721,10 +833,13 @@ def compose_label(t, box, src, clean, rules, inp):
     return row, roi
 
 
-def kept_row(t, reason):
+def kept_row(t, reason, glyph_coverage=None):
     """Row for a label whose pixels were left untouched (pending or not renderable)."""
     return dict(t, to=t.get('to'), operation='kept', pending=True, reason=reason,
-                font_size=None, font_file=None, font_index=None, lines=[], ink_box=None, alignment=None,
+                font_size=None, font_file=None, font_index=None,
+                glyph_coverage=glyph_coverage if isinstance(glyph_coverage, dict)
+                else empty_coverage('not_rendered'),
+                lines=[], ink_box=None, alignment=None,
                 masked=bool(t.get('mask') or (t.get('style') or {}).get('mask')), warnings=[],
                 codepoints=[], changed_pixels=0)
 
@@ -790,13 +905,15 @@ def process(args):
         except LabelIssue as exc:
             if on_error == 'fail':
                 raise ValueError('label %s: %s' % (tid, exc))
-            row = kept_row(t, 'not rendered, original pixels kept: %s' % exc)
+            row = kept_row(t, 'not rendered, original pixels kept: %s' % exc,
+                           glyph_coverage=getattr(exc, 'glyph_coverage', None))
             rows.append(row); pending.append(tid); checked.append((row, box))
             continue
         canvas.paste(roi, box)
         rows.append(row); checked.append((row, box))
         warnings.extend(row.get('warnings') or [])
     status = status_partial if pending else status_ok
+    glyph_summary = coverage_summary(rows)
     figure = out / names['figure']; audit = out / names['labels_check']
     if args.verify:
         require(audit.is_file() and (out / 'result.json').is_file(),
@@ -806,6 +923,7 @@ def process(args):
                 previous['labels'] == json.loads(json.dumps(rows)), 'audit or source mismatch')
         require(previous.get('outside_changed_pixels') == 0 and previous.get('status') == status
                 and previous.get('pending_labels', []) == pending, 'audit fields mismatch')
+        require(previous.get('glyph_coverage') == glyph_summary, 'glyph coverage mismatch')
         result = read(out / 'result.json')
         require(result.get('case_id') == case['case_id'] and result.get('status') == status
                 and all(k in result and result[k] == v for k, v in cnames.items()), 'result contract mismatch')
@@ -854,8 +972,10 @@ def process(args):
                       model_provenance=prov, status=status, pending_labels=pending,
                       source_sha256=sha(original), figure_sha256=sha(figure),
                       clean_sha256=sha(clean_file) if clean is not None else None,
+                      glyph_coverage=glyph_summary,
                       checks={'png_readback': True, 'outside_rgba_exact': True,
-                              'inside_boxes_replayed': True, 'ocr': 'not_run'},
+                              'inside_boxes_replayed': True, 'glyph_coverage_recorded': True,
+                              'ocr': 'not_run'},
                       limitations=limitations))
     write(out / 'result.json', dict(cnames, case_id=case['case_id'], status=status, mode=mode,
                                     pending_labels=pending, limitations=limitations))

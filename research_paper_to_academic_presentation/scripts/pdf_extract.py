@@ -65,6 +65,42 @@ def norm(s):
     return re.sub(r'\s+', ' ', s or '').strip()
 
 
+_CJK_RE = re.compile(r'[\u4e00-\u9fff]')
+_ASCII_TOKEN = r'[A-Za-z0-9µμΩÅ°%‰.+\-–=<>]+'
+_ASCII_RUN_RE = re.compile(r'(?<![A-Za-z0-9])%s(?: %s)+(?![A-Za-z0-9])' % (_ASCII_TOKEN, _ASCII_TOKEN))
+_NUM_UNIT_RE = re.compile(r'^([-+±]?\d+(?:[.,]\d+)?)([A-Za-zµμΩÅ°%‰][A-Za-z0-9µμΩÅ°%‰/²³]*)$')
+_NUM_SINGLE_UNIT_RE = re.compile(r'^([-+±]?\d+(?:[.,]\d+)?)([A-Za-zµμΩÅ°%‰])$')
+
+
+def repair_cjk_spacing(raw):
+    """Undo the per-glyph spaces some CJK PDF fonts produce on extraction
+    (e.g. PyMuPDF china-s gives '4 5 0  n m' for '450 nm').  Only lines that
+    contain CJK are touched; 2+ spaces are kept as segment/column boundaries
+    and a number+unit pair is re-separated so value parsing still works."""
+    s = raw or ''
+    if not _CJK_RE.search(s):
+        return norm(s)
+    segs = [p.strip() for p in re.split(r'\s{2,}', s.strip()) if p.strip()]
+    fixed = []
+    for seg in segs:
+        def _join(m):
+            parts = m.group(0).split(' ')
+            cand = ''.join(parts)
+            mu = _NUM_UNIT_RE.match(cand)
+            if mu and is_unit_token(mu.group(2)):
+                return mu.group(1) + ' ' + mu.group(2)
+            if all(len(p) == 1 for p in parts):
+                ms = _NUM_SINGLE_UNIT_RE.match(cand)
+                if ms and is_unit_token(ms.group(2)):
+                    return ms.group(1) + ' ' + ms.group(2)
+                return cand
+            return cand if is_unit_token(cand) else m.group(0)
+        fixed.append(_ASCII_RUN_RE.sub(_join, seg))
+    out = ' '.join(fixed)
+    out = re.sub(r'\s+([，。；：、！？])', r'\1', out)
+    return norm(out)
+
+
 def _first_word(s):
     m = re.match(r'[A-Za-z]+', s or '')
     return m.group(0) if m else ''
@@ -188,16 +224,18 @@ class PDFDoc:
             lines = []
             for b in page.get_text('dict').get('blocks', []):
                 for ln in b.get('lines', []):
-                    t = norm(''.join(sp.get('text', '') for sp in ln.get('spans', [])))
+                    t = repair_cjk_spacing(''.join(sp.get('text', '') for sp in ln.get('spans', [])))
                     if t:
                         lines.append({'text': t, 'y': round(ln['bbox'][1], 1),
                                       'bbox': [round(v, 1) for v in ln['bbox']]})
                         m = INLINE_CAPTION_RE.search(t)
                         if m and not is_caption_start(t):
                             self.inline_caption_hits.append({'page': i + 1, 'excerpt': t[:120]})
+            raw_page_text = page.get_text('text') or ''
+            page_text = norm(' '.join(repair_cjk_spacing(l) for l in raw_page_text.splitlines()))
             self.pages.append({'page': i + 1,
                                 'rect': [round(page.rect.width, 1), round(page.rect.height, 1)],
-                                'text': norm(page.get_text('text') or ''),
+                                'text': page_text,
                                 'lines': lines,
                                 'images': len(page.get_images(full=True))})
 

@@ -17,7 +17,7 @@ from pathlib import Path
 
 from figlib import qa as Q
 from figlib import stats as S
-from figlib.kit import (PALETTE, axis_limits, choose_font, fit_bottom, fit_left, jitter, luma,
+from figlib.kit import (PALETTE, apply_font, axis_limits, fit_bottom, fit_left, jitter, luma,
                         tick_fontsize)
 from figlib.stats import fmt_sig
 
@@ -35,12 +35,9 @@ def _figure(label_text, requested, width_mm, height_mm, dpi):
     weights = {}
     for f in font_manager.fontManager.ttflist:
         weights.setdefault(f.name, set()).add(f.weight)
-    chosen = choose_font(label_text, weights, requested)
-    plt.rcParams.update({"font.family": "sans-serif",
-                         "font.sans-serif": ([chosen] if chosen else []) + ["DejaVu Sans"],
-                         "axes.unicode_minus": False, "pdf.fonttype": 42,
-                         "ps.fonttype": 42, "svg.hashsalt": "figkit"})
-    return plt, plt.figure(figsize=(width_mm / 25.4, height_mm / 25.4), dpi=dpi), chosen
+    chosen, chain, glyph = apply_font(plt, label_text, weights=weights, requested=requested)
+    return (plt, plt.figure(figsize=(width_mm / 25.4, height_mm / 25.4), dpi=dpi),
+            chosen, chain, glyph)
 
 
 def _finish_axes(ax, y_label, title, y_ticks, integer=False, rect=None, width_mm=None):
@@ -70,7 +67,7 @@ def render_box(png_path, pdf_path, items, *, y_label, groups_label="Group", titl
     """Box plots (whiskers = min..max, box = q1..q3, line = median) with the
     raw observations overlaid; returns a manifest of the drawn points."""
     groups = [s["group"] for s in items]
-    plt, fig, chosen = _figure(
+    plt, fig, chosen, font_chain, glyph = _figure(
         " ".join([y_label, groups_label, title or ""] + groups), font, width_mm, height_mm, dpi)
     rect = [0.13, 0.16, 0.8, 0.74]
     ax = fig.add_axes(rect)
@@ -107,11 +104,15 @@ def render_box(png_path, pdf_path, items, *, y_label, groups_label="Group", titl
     widest_pt = max(len(part) for lab in tick_labels for part in lab.split("\n")) * 0.55 * tfs
     slot_mm = rect[2] * width_mm / max(len(groups), 1)
     tight = widest_pt / 72.0 * 25.4 > 0.92 * slot_mm
+    from figlib.lint import lint_figure
+    layout = lint_figure(fig, ax)
     fig.savefig(png_path, dpi=dpi, facecolor="white")
     fig.savefig(pdf_path, facecolor="white",
                 metadata={"CreationDate": None, "ModDate": None})
     plt.close(fig)
-    return {"font": chosen, "dpi": dpi, "width_mm": width_mm, "height_mm": height_mm,
+    return {"font": chosen, "font_chain": font_chain, "glyph_coverage": glyph,
+            "layout_lint": layout,
+            "dpi": dpi, "width_mm": width_mm, "height_mm": height_mm,
             "axes_rect": rect, "x_lim": x_lim, "y_lim": [lo, hi], "marks": marks,
             "tick_labels_tight": bool(tight),
             "face_luminance": [{"group": s["group"], "marker": "box",
@@ -122,8 +123,8 @@ def render_box(png_path, pdf_path, items, *, y_label, groups_label="Group", titl
 def render_hist(png_path, pdf_path, edges, counts, *, x_label, y_label="Count",
                 title=None, width_mm=150.0, height_mm=95.0, dpi=300, font=None):
     """Histogram drawn as bars from the computed bin edges and counts."""
-    plt, fig, chosen = _figure(" ".join([x_label, y_label, title or ""]),
-                               font, width_mm, height_mm, dpi)
+    plt, fig, chosen, font_chain, glyph = _figure(
+        " ".join([x_label, y_label, title or ""]), font, width_mm, height_mm, dpi)
     rect = [0.14, 0.16, 0.78, 0.74]
     ax = fig.add_axes(rect)
     st = PALETTE[0]
@@ -138,11 +139,15 @@ def render_hist(png_path, pdf_path, edges, counts, *, x_label, y_label="Count",
     ax.set_position(rect)
     ax.set_xlabel(x_label, fontsize=10.5)
     _finish_axes(ax, y_label, title, None, integer=True, rect=rect, width_mm=width_mm)
+    from figlib.lint import lint_figure
+    layout = lint_figure(fig, ax)
     fig.savefig(png_path, dpi=dpi, facecolor="white")
     fig.savefig(pdf_path, facecolor="white",
                 metadata={"CreationDate": None, "ModDate": None})
     plt.close(fig)
-    return {"font": chosen, "dpi": dpi, "width_mm": width_mm, "height_mm": height_mm,
+    return {"font": chosen, "font_chain": font_chain, "glyph_coverage": glyph,
+            "layout_lint": layout,
+            "dpi": dpi, "width_mm": width_mm, "height_mm": height_mm,
             "axes_rect": rect, "x_lim": x_lim, "y_lim": y_lim,
             "face_luminance": [{"group": "histogram", "marker": "bar",
                                 "luma_0_255": luma(st["face"])}]}
@@ -158,15 +163,17 @@ def render_heatmap(png_path, pdf_path, names, matrix, ns, *, title=None,
     marks.csv.
     """
     import matplotlib.colors
-    plt, fig, chosen = _figure(" ".join([title or ""] + names), font,
-                               width_mm, height_mm, dpi)
+    plt, fig, chosen, font_chain, glyph = _figure(
+        " ".join([title or ""] + names), font, width_mm, height_mm, dpi)
     try:
         cmap = plt.colormaps["RdBu_r"]
     except (AttributeError, KeyError):
         cmap = plt.get_cmap("RdBu_r")
     k = len(names)
     annotate_n = k <= 6
-    rect = [0.32, 0.12, 0.58, 0.76]
+    # Leave a gap between the matrix cells and the colour bar: its tick labels
+    # used to collide with the last column's r/n annotations on narrow canvases.
+    rect = [0.30, 0.14, 0.46, 0.74]
     ax = fig.add_axes(rect)
     for i in range(k):
         for j in range(k):
@@ -191,7 +198,7 @@ def render_heatmap(png_path, pdf_path, names, matrix, ns, *, title=None,
         ax.set_title(title, fontsize=10)
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
-    cb = fig.add_axes([0.94, 0.12, 0.024, 0.76])  # manual vector colour bar
+    cb = fig.add_axes([0.90, 0.14, 0.024, 0.74])  # manual vector colour bar
     for t in range(64):
         val = 1 - 2 * t / 63
         cb.add_patch(plt.Rectangle((0, t / 64), 1, 1 / 64,
@@ -203,11 +210,15 @@ def render_heatmap(png_path, pdf_path, names, matrix, ns, *, title=None,
     cb.set_yticklabels(["-1", "-0.5", "0", "0.5", "1"], fontsize=7)
     cb.set_xticks([])
     cb.set_ylabel("Pearson r", fontsize=8)
+    from figlib.lint import lint_figure
+    layout = lint_figure(fig, ax)
     fig.savefig(png_path, dpi=dpi, facecolor="white")
     fig.savefig(pdf_path, facecolor="white",
                 metadata={"CreationDate": None, "ModDate": None})
     plt.close(fig)
-    return {"font": chosen, "dpi": dpi, "width_mm": width_mm, "height_mm": height_mm,
+    return {"font": chosen, "font_chain": font_chain, "glyph_coverage": glyph,
+            "layout_lint": layout,
+            "dpi": dpi, "width_mm": width_mm, "height_mm": height_mm,
             "axes_rect": rect, "x_lim": [-.5, k - .5], "y_lim": [-.5, k - .5],
             "grayscale_encoding": {"colormap": "RdBu_r (diverging, fixed range [-1, 1])",
                                    "note": "luminance encodes |r|, hue encodes the sign; "
@@ -447,6 +458,15 @@ def _tail(src, out, plan, header, prov, cid, contract, outs, cleaned_name, audit
         limitations.append("PNG size/dpi check skipped: Pillow not installed")
     pdf = Q.pdf_report(o["vector"], w_mm, h_mm, expect_texts=expect_texts)
     font = manifest["font"]
+    glyph = manifest.get("glyph_coverage") or {}
+    layout = manifest.get("layout_lint") or {}
+    if glyph.get("missing"):
+        limitations.append("missing glyphs in labels: %s"
+                           % ", ".join("%s (%s)" % (m["char"], m["codepoint"])
+                                       for m in glyph["missing"][:8]))
+    if layout and not layout.get("ok", True):
+        from figlib.lint import summarize_issues
+        limitations.append("layout lint: " + summarize_issues(layout))
     if font is None and any(ord(ch) > 0x2E7F for ch in
                             " ".join(expect_texts + [plan.get("title") or ""])):
         limitations.append("no CJK font found: Chinese characters in the labels will not "
@@ -465,7 +485,8 @@ def _tail(src, out, plan, header, prov, cid, contract, outs, cleaned_name, audit
         "limitations": limitations, "duplicates": duplicates, "missing": missing,
         "png_size_dpi": png, "pdf_vector": pdf, "marks_recompute": mk,
         "grayscale_encoding": manifest.get("face_luminance") or manifest.get("grayscale_encoding"),
-        "font_used": font, "definitions": defs,
+        "font_used": font, "font_chain": manifest.get("font_chain"),
+        "glyph_coverage": glyph, "layout_lint": layout, "definitions": defs,
         "file_sizes": {k: Q.file_report(v) for k, v in o.items() if k != "qa"},
         "problems": problems,
     }
@@ -487,7 +508,8 @@ def _tail(src, out, plan, header, prov, cid, contract, outs, cleaned_name, audit
     }
     result.update(extra_result)
     return finish(out, result, checks, contract, plan, src, prov, header, o,
-                  [pdf.get("skipped"), png.get("skipped")], audit_name)
+                  [pdf.get("skipped"), png.get("skipped"), bool(glyph.get("missing")),
+                   not layout.get("ok", True)], audit_name)
 
 
 def run_box(src, out, plan, header, rows, prov, cid, contract, outs, cleaned_name,

@@ -10,7 +10,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from figlib import qa as Q
-from figlib.kit import PALETTE, choose_font
+from figlib.kit import PALETTE, apply_font
 
 
 def panels(src, out, p, head, rows, prov, cid, contract, outs, audit_name):
@@ -71,13 +71,11 @@ def panels(src, out, p, head, rows, prov, cid, contract, outs, audit_name):
         fonts.setdefault(t.name, set()).add(t.weight)
     label_text = " ".join([p.get("title") or "", x, *ys] + [str(g) for g in series]
                           + [str(units.get(k) or "") for k in units])
-    chosen = choose_font(label_text, fonts, requested=p.get("font"))
+    chosen, font_chain, glyph = apply_font(plt, label_text, weights=fonts,
+                                           requested=p.get("font"))
     matplotlib.rcParams.update({
-        "font.family": "sans-serif",
-        "font.sans-serif": ([chosen] if chosen else []) + ["DejaVu Sans"],
-        "pdf.fonttype": 42, "font.size": 9,
+        "font.size": 9,
         "axes.spines.right": False, "axes.spines.top": False,
-        "svg.hashsalt": "figkit", "axes.unicode_minus": False,
     })
     fig, axs = plt.subplots(len(ys), 1, figsize=(w / 25.4, h / 25.4),
                             layout="constrained", squeeze=False)
@@ -113,6 +111,8 @@ def panels(src, out, p, head, rows, prov, cid, contract, outs, audit_name):
             ax.legend(loc="upper left", bbox_to_anchor=(1, 1), frameon=False)
     if p.get("title"):
         fig.suptitle(p["title"])
+    from figlib.lint import lint_figure, summarize_issues
+    layout = lint_figure(fig, list(axs[:, 0]))
     paths = {k: out / v for k, v in outs.items()}
     fig.savefig(paths["figure"], dpi=dpi)
     fig.savefig(paths["vector"], metadata={"CreationDate": None, "ModDate": None})
@@ -167,6 +167,12 @@ def panels(src, out, p, head, rows, prov, cid, contract, outs, audit_name):
         limits.append("unit not given in plan for: " + ", ".join(missing_units))
     if p.get("include_significance"):
         limits.append("significance not evaluated")
+    if glyph.get("missing"):
+        limits.append("missing glyphs in labels: %s"
+                      % ", ".join("%s (%s)" % (m["char"], m["codepoint"])
+                                  for m in glyph["missing"][:8]))
+    if not layout.get("ok", True):
+        limits.append("layout lint: " + summarize_issues(layout))
     with paths["marks"].open(encoding="utf8", newline="") as f:
         actual = list(csv.DictReader(f))
     loc_rows = dict(zip(prov["locs"], rows))
@@ -178,6 +184,9 @@ def panels(src, out, p, head, rows, prov, cid, contract, outs, audit_name):
             raise ValueError("marks/source mismatch")
     prov_out = {k: v for k, v in prov.items() if k not in ("source", "locs")}
     prov_out["file"] = Path(src).name
+    points_by_panel = [{"panel": y, "n": sum(1 for r in points if r[0] == y)} for y in ys]
+    points_by_series = [{"series": g, "n": sum(1 for r in points if r[1] == g)}
+                        for g in series]
     res = dict(
         case_id=cid,
         status="ok",
@@ -190,6 +199,9 @@ def panels(src, out, p, head, rows, prov, cid, contract, outs, audit_name):
         duplicates=0,
         missing=len(missing),
         dropped=len(dropped),
+        pairs_checked=len(actual),
+        points_by_panel=points_by_panel,
+        points_by_series=points_by_series,
         sources=[prov_out, {"script": outs["script"], "sha256": sha256(paths["script"])}],
         input={"file": Path(src).name, "sha256": sha256(src), "rows": prov["rows"],
                "format": prov["format"], "header": head, "encoding": prov.get("encoding"),
@@ -200,6 +212,8 @@ def panels(src, out, p, head, rows, prov, cid, contract, outs, audit_name):
     )
     qa = dict(png=png, pdf=pdf, pairs_checked=len(actual), axes=axes_meta,
               vector_readback=rb, duplicates=0, missing=len(missing), dropped=len(dropped),
+              layout_lint=layout, glyph_coverage=glyph, font_used=chosen,
+              font_chain=font_chain,
               status="ok", limitations=list(limits),
               definitions=res["definitions"],
               file_sizes={k: Q.file_report(v) for k, v in paths.items() if k != "qa"})

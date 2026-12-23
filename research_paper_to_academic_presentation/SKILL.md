@@ -22,6 +22,19 @@ python $SKILL/scripts/render.py --pptx /app/output/presentation.pptx \
 python $SKILL/scripts/deck_to_json.py /app/output/presentation.pptx --result /app/output/result.json --pretty
 ```
 
+- Add `--verify` to step 1 to replay the same inputs in a temp dir and compare
+  the deck hash, `content_map`, `evidence_map`, `deck_check`, `ooxml_check`,
+  contract fields and every other deterministic key; a mismatch rewrites
+  `result.json` to `status=failed`, `stage=verify` (`VERIFY_MISMATCH`, exit 1).
+- Add `--strict-titles` to turn topic/topic-prefixed slide titles into a
+  `TITLE_NOT_ACTION` exception (default: they are reported in `deck_check`
+  and as `TOPIC_TITLE` / `TOPIC_PREFIXED_TITLE` notices only).
+- Step 1 also writes `deck_check.json` (ghost-deck/action-title report) and
+  `evidence_map.json` (one page-anchored record per claim) next to
+  `result.json`.  Re-run the ghost-deck test on an existing deck with
+  `python $SKILL/scripts/paper_ppt.py check-deck --pptx DECK.pptx [--result result.json]`
+  (or `--check-deck --pptx DECK.pptx`).
+
 - Install hint, only if step 0 reports `MISSING_DEPENDENCY`:
   `python -m pip install "pymupdf>=1.24" "python-pptx>=1.0" "Pillow>=10" "lxml>=5"`.
   A missing package yields `status=failed`, `MISSING_DEPENDENCY`, the exact
@@ -47,7 +60,9 @@ python $SKILL/scripts/paper_ppt.py inspect --pdf PAPER.pdf --out $WORK/pdf_index
 |-|-|-|
 | auto (default) | text-layer PDF, own-line captions, value lines or grid tables | extracts claims/tables/figures, plans slides, builds the deck |
 | `inspect` | before planning any complex paper | per-page text, per-line bbox, `find_tables()` grids, image bboxes |
-| `--plan plan.json` | complex papers, real figure crops, multi-column tables | the agent authors slides; the SAME checks still apply (quote on cited page, table cells on cited page, no added significance, template identity) |
+| `--plan plan.json` | complex papers, real figure crops, multi-column tables | the agent authors slides; the SAME checks still apply (quote on cited page, table cells on cited page, no added significance, template identity); overflow text is shrunk to 12 pt, then split into a `(cont.)` page when the workorder slide budget has a free slot |
+| `--verify` | before delivery / for a deterministic audit | replays step 1 in a temp dir and compares hash, content_map, evidence_map, deck_check, ooxml_check, contract fields; mismatch -> `failed` + `stage=verify` |
+| `check-deck` / `--check-deck` | quick ghost-deck gate on any existing deck | reads only slide titles (+ result.json roles) -> `deck_check.json`; exit 0 when the title sequence tells the story, 1 otherwise (`--strict-titles` also fails topic-prefixed titles) |
 
 `plan.json` (minimal; `sources[0].page` is the cited page):
 
@@ -91,6 +106,11 @@ top-level keys with the contract's own field names (literal numbers/strings
 kept; unmappable names reported empty, never invented). Core result keys
 (`status`, `case_id`, `content_map`, ...) keep their computed values. The same
 contract keys are present in a `failed` result (empty artifact values).
+`contract_report` records `filled`, `unfilled`, `required_unmapped` and the
+alias used per field. A field marked `"required": true` (or named in
+`output_contract_required`) that has no filename / literal / known alias raises
+`UNMAPPED_CONTRACT_FIELD`, exit 2, with the field names in `exceptions` and
+`contract_report.required_unmapped`.
 Completion status: `success_status` / `completion_status` / `status_on_completion`
 key, or the phrase `status X on completion` (default `success`).
 
@@ -110,22 +130,36 @@ key, or the phrase `status X on completion` (default `success`).
 | Render | LibreOffice PDF + per-page PNG; page count, non-empty pages, fonts and their embedding read back (`PDF_FONT_NOT_EMBEDDED`, `PDF_PAGE_COUNT_MISMATCH`, `PDF_PAGE_EMPTY`); no renderer -> `RENDER_UNAVAILABLE`, `status=partial` (when a deck exists), no PDF is fabricated |
 | Notes | zh `讲解（N 秒）：要点…｜精确保留数值…｜过渡…｜来源：第 N 页。`; en `Talk (N s): Cue: ... Keep exactly: ... Next: ... Source: pN.` - never a copy of the slide text |
 | Timing | a plan whose integer seconds already sum to `total_seconds` is kept verbatim; otherwise given seconds act as relative weights and are rescaled (integers, exact sum, never negative) |
-| Determinism | `editable_source_sha256` = sha256 over sorted `part: sha256(bytes)` of the saved PPTX (zip entry mtimes, which vary per run, are excluded); `result.json` differs across reruns only in `elapsed_seconds` and `runtime.time` |
+| Action titles / ghost deck | `deck_check` classifies every title (`action`, `evidence_label`, `nominal`, `topic`, `topic_prefixed`, `empty`), lists `topic_titles` / `weak_titles` and builds the title-only `story_titles`; `story_ok` needs no topic-only titles and enough claim/evidence titles, `strict_ok` also rejects topic prefixes; written to `deck_check.json` and `result.json`; `--strict-titles` turns failures into `TITLE_NOT_ACTION` |
+| OOXML structure | immediately after every `prs.save()` (all slide XML written) `validate_ooxml()` checks: zip integrity, required parts, every XML part parses, `[Content_Types].xml` covers every part, every internal relationship target exists, slide `r:id`/`r:embed` resolve, `cNvPr` shape ids unique per slide/layout/master, `sldIdLst` ids unique/increasing and in slide-part order; report in `ooxml_check`, failure -> `OOXML_INVALID` |
+| Evidence map | `evidence_map` (and `evidence_map.json`) has one record per claim: slide, role, point, `source_page`, verbatim `quote`, figure/table label, `quote_on_cited_page`, `status` = `verified`/`unverified`, `found_on_page`; summary counts points/verified/unverified; a mismatch is never upgraded |
+| Text fit | `fit_size_report()` estimates wrapped lines; shrinks only down to 12 pt and records `fit_action` (`fits`, `shrunk_to_<n>pt`, `overflow_at_min_pt_needs_split`, `split_into_<n>`, `fits_with_graphic`, `table_height_clipped`) per slide in `content_map[].fit` and `compliance_checks.fit_actions`; still overflowing at 12 pt -> `TEXT_OVERFLOW_AT_MIN_PT`; a free workorder slide slot is used to split into `(cont.)` pages (`SLIDE_SPLIT_FOR_FIT`) |
+| Version record | `version_record` records skill/schema version, SHA-256 of the scripts, input PDF/template/workorder, deck hash and a change log; `render.py` adds `render.json` / `runtime.render` with backend, fonts, page text and previews |
+| Early partial | a `status=partial`, `stage=started` result skeleton is written before extraction; a mid-run crash leaves a readable result instead of nothing; the final result overwrites it |
+| Determinism | `editable_source_sha256` = sha256 over sorted `part: sha256(bytes)` of the saved PPTX (zip entry mtimes, which vary per run, are excluded); `result.json` differs across reruns only in `elapsed_seconds` and `runtime.time`; `--verify` replays and compares every deterministic key |
 
 ## result.json (contract fields always present)
 
-Always: `case_id`, `status`, `editable_source`, `editable_source_sha256`,
+Always: `case_id`, `status`, `stage`, `editable_source`, `editable_source_sha256`,
 `export_artifact`, `content_map`, `compliance_checks`, `exceptions`,
 `limitations`; plus `notices` (`SUPPLEMENTARY_EXCLUDED`, `CAPTION_INLINE_UNPARSED`,
-`TABLE_GRID_BACKEND_FALLBACK`), `dropped_items`, `uncertainty`, `changes`,
+`TABLE_GRID_BACKEND_FALLBACK`, `TOPIC_TITLE`, `TOPIC_PREFIXED_TITLE`, `TITLE_MISSING`,
+`SLIDE_SPLIT_FOR_FIT`), `dropped_items`, `uncertainty`, `changes`,
 `table_pairing_diagnostics`, `template` / `source_pdf` (basename + sha256),
-`runtime`, `elapsed_seconds`, and every `output_contract` field.
+`runtime`, `elapsed_seconds`, `evidence_map` / `evidence_map_summary`,
+`deck_check`, `ooxml_check`, `split_events`, `contract_report`, `version_record`,
+every `output_contract` field, and `verify` when `--verify` ran.
+Sidecar files next to `result.json`: `deck_check.json`, `evidence_map.json`
+(never written when no deck/content_map exists).
 
 `content_map[]` per slide: `slide`, `role`, `seconds`, `title`, `layout`,
-`claims[]` (`claim`, `source_page`, `quote`, `quote_on_cited_page`, `rows_verified`,
+`fit_action` / `fit` (`font_pt`, `estimated_lines`, `fit_overflow`, `max_pt`,
+`min_pt`), `claims[]` (`claim`, `source_page`, `quote`, `verbatim_quote`,
+`quote_on_cited_page`, `status` = `verified`/`unverified`, `rows_verified`,
 `figure_number`, `found_on_page`, `caption_page`), `sources[]` (`file`, `page`,
-`quote`, `claim`, `kind`, `label`, `rows`, `rows_verified`; present only when a
-quote and its cited page exist), `table_*` / `figure_*`, `checks`
+`quote`, `verbatim_quote`, `status`, `claim`, `kind`, `label`, `rows`,
+`rows_verified`; present only when a quote and its cited page exist),
+`table_*` / `figure_*`, `table_fit` (plan mode), `checks`
 (`quote_on_cited_page`, `sources_present`, `notes_present`, `seconds_match_notes`,
 plus `native_table` / `table_cells_verified` on table slides; `pdf_page_text` /
 `preview_present` are added by `render.py`), `changes`, `limitations`.
@@ -147,6 +181,10 @@ exists), exception `RENDER_UNAVAILABLE`, exit 1.
 | missing package | `failed` + `MISSING_DEPENDENCY` + install command, exit 1 |
 | missing/corrupt workorder, corrupt / 0-byte / password-protected PDF, missing template | `failed` + `RUN_FAILED`, exit 1, no deck file, `case_id` + readable contract fields kept |
 | bad/empty `--plan` (invalid JSON, no `slides` list, `"slides": []`) | `failed` + `RUN_FAILED`, exit 1, no deck |
+| required contract field unmappable (`"required": true` or `output_contract_required`) | `failed` + `UNMAPPED_CONTRACT_FIELD`, exit 2, field names in `contract_report.required_unmapped` |
+| `--verify` replay differs | `failed`, `stage=verify`, `VERIFY_MISMATCH`, exit 1 (old `success` is not kept) |
+| text still overflows at the 12 pt floor | `TEXT_OVERFLOW_AT_MIN_PT`, `partial`; with a free slide slot the page is split first (`SLIDE_SPLIT_FOR_FIT`) |
+| OOXML structure check fails | `OOXML_INVALID`, `partial` (deck is not silently shipped as clean) |
 | no soffice / soffice fails | `render.py` exit 1, `render_unavailable`, result `partial`, no PDF |
 | quote / table cell not on the cited page | exception + `partial` (deck kept; fix inputs, re-run) |
 | plan slide without `sources[]` | `NO_SOURCE_CLAIM` (+ `QUOTE_NOT_ON_CITED_PAGE`), `partial` |
@@ -168,9 +206,20 @@ exists), exception `RENDER_UNAVAILABLE`, exit 1.
   the result stays `partial` with `render_unavailable`.
 - No numeric significance, causality or comparison is inferred when the source
   does not state it.
+- `deck_check` is a heuristic over title strings: it flags topic-only titles and
+  counts claim/evidence titles, but cannot prove the story is semantically
+  complete; review `story_titles` and the rendered pages.
+- OOXML checks cover package structure, not whether PowerPoint/WPS will render
+  every shape identically; `render.py` read-back needs LibreOffice.
+- Overflow is estimated from character widths (CJK treated as 1 em), not a real
+  text layout engine; `fit_action` is a plan/report signal, not a measurement.
 
 ## Self-test
 
 `python $SKILL/selftest.py` builds synthetic PDF/PPTX fixtures and workorders in
 a `tempfile` directory only (writes nothing into the skill directory), runs the
-three commands plus failure/plan paths and prints per-check pass/fail.
+three commands plus failure/plan/verify/overflow/ghost-deck paths and prints
+per-check pass/fail.  Dependency-free groups (OOXML structure, title
+classification, fit/split, contract mapping, evidence map, replay compare,
+version record, sidecars) run even when PyMuPDF / python-pptx are absent; the
+fixture groups print `SKIPPED ... skipped-groups` in that case.

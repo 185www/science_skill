@@ -29,6 +29,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import math
+from pathlib import Path
 
 AXES_RECT = [0.14, 0.175, 0.54, 0.72]   # left, bottom, width, height (figure fraction)
 X_PAD = 0.55
@@ -43,8 +44,11 @@ PALETTE = [
     {"marker": "P", "edge": "#1a4a4a", "face": "#9fd5d5"},
     {"marker": "X", "edge": "#4b3f1a", "face": "#d9c27a"},
 ]
-CJK_FONTS = ["Noto Sans CJK SC", "Noto Sans SC", "Microsoft YaHei", "SimHei",
-             "WenQuanYi Zen Hei", "Source Han Sans SC", "PingFang SC", "DengXian"]
+CJK_FONTS = ["Noto Sans CJK SC", "Noto Sans SC", "Noto Sans CJK JP", "Noto Sans CJK KR",
+             "Noto Sans CJK TC", "Noto Sans CJK HK", "Microsoft YaHei", "SimHei",
+             "WenQuanYi Zen Hei", "Source Han Sans SC", "PingFang SC", "DengXian",
+             "Noto Serif CJK JP"]
+FONT_CACHE = {}
 
 
 # -------------------------------------------------------------------- layout
@@ -240,6 +244,106 @@ def choose_font(label_text, weights, requested=None):
     return "DejaVu Sans" if "DejaVu Sans" in weights else next(iter(sorted(weights)), None)
 
 
+def font_chain(chosen, weights):
+    """Ordered fallback list: the chosen face first, then installed CJK faces,
+    then DejaVu Sans.  matplotlib only falls back glyph-by-glyph when
+    ``font.family`` is a LIST of concrete family names."""
+    chain = [chosen] if chosen else []
+    for name in CJK_FONTS:
+        if name in weights and name not in chain:
+            chain.append(name)
+    if "DejaVu Sans" in weights and "DejaVu Sans" not in chain:
+        chain.append("DejaVu Sans")
+    return chain
+
+
+def _font_cmap(path):
+    """Union cmap of a font file (all faces for a .ttc), cached per path."""
+    if path in FONT_CACHE:
+        return FONT_CACHE[path]
+    cmap = {}
+    try:
+        from fontTools.ttLib import TTFont, TTCollection
+        if str(path).lower().endswith((".ttc", ".otc")):
+            coll = TTCollection(path, lazy=True)
+            try:
+                for face in coll.fonts:
+                    try:
+                        cmap.update(face.getBestCmap() or {})
+                    except Exception:
+                        pass
+            finally:
+                try:
+                    coll.close()
+                except Exception:
+                    pass
+        else:
+            face = TTFont(path, lazy=True)
+            try:
+                cmap = dict(face.getBestCmap() or {})
+            finally:
+                face.close()
+    except Exception:
+        cmap = {}
+    FONT_CACHE[path] = cmap
+    return cmap
+
+
+def glyph_coverage(text, chain):
+    """Check every non-space code point of *text* against the cmap union of
+    the fallback chain with fontTools.  Missing glyphs are reported, never
+    silently drawn as tofu boxes."""
+    chars = sorted({ch for ch in (text or "") if not ch.isspace()})
+    if not chars:
+        return {"checked": True, "required": 0, "missing": [], "fonts": [], "ok": True}
+    try:
+        import fontTools.ttLib  # noqa: F401
+    except Exception:
+        return {"checked": False, "ok": True, "required": len(chars), "missing": [],
+                "fonts": [], "reason": "fontTools unavailable; glyph coverage not checked"}
+    try:
+        from matplotlib import font_manager
+    except Exception:
+        return {"checked": False, "ok": True, "reason": "font_manager unavailable"}
+    union, fonts = set(), []
+    for name in chain:
+        try:
+            path = font_manager.findfont(font_manager.FontProperties(family=name),
+                                         fallback_to_default=False)
+        except Exception:
+            continue
+        if not path or not Path(path).is_file():
+            continue
+        cmap = _font_cmap(path)
+        fonts.append({"name": name, "file": Path(path).name, "glyphs": len(cmap)})
+        union.update(cmap.keys())
+    if not fonts:
+        return {"checked": False, "ok": True, "required": len(chars), "missing": [],
+                "fonts": [], "reason": "no resolvable font file"}
+    missing = [{"char": ch, "codepoint": "U+%04X" % ord(ch)}
+               for ch in chars if ord(ch) not in union]
+    return {"checked": True, "required": len(chars), "missing": missing,
+            "fonts": fonts, "ok": not missing}
+
+
+def apply_font(plt, label_text, weights=None, requested=None):
+    """Choose a font, set a LIST ``font.family`` (per-glyph fallback) and
+    return (chosen, chain, glyph_coverage)."""
+    if weights is None:
+        from matplotlib import font_manager
+        weights = {}
+        for f in font_manager.fontManager.ttflist:
+            weights.setdefault(f.name, set()).add(f.weight)
+    chosen = choose_font(label_text, weights, requested=requested)
+    chain = font_chain(chosen, weights)
+    plt.rcParams["font.family"] = chain if chain else ["sans-serif"]
+    plt.rcParams["axes.unicode_minus"] = False
+    plt.rcParams["pdf.fonttype"] = 42
+    plt.rcParams["ps.fonttype"] = 42
+    plt.rcParams["svg.hashsalt"] = "figkit"
+    return chosen, chain, glyph_coverage(label_text, chain)
+
+
 def render(png_path, pdf_path, summary, *, y_label, groups_label="Group",
            error_def="sd", title=None, width_mm=150.0, height_mm=95.0, dpi=300,
            palette=None, validate=True, axes_rect=None, font=None, y_ticks=None):
@@ -257,13 +361,7 @@ def render(png_path, pdf_path, summary, *, y_label, groups_label="Group",
         weights.setdefault(f.name, set()).add(f.weight)
     label_text = " ".join([y_label, groups_label, title or ""]
                           + [str(s["group"]) for s in summary])
-    chosen = choose_font(label_text, weights, requested=font)
-    plt.rcParams["font.family"] = "sans-serif"
-    plt.rcParams["font.sans-serif"] = ([chosen] if chosen else []) + ["DejaVu Sans"]
-    plt.rcParams["axes.unicode_minus"] = False
-    plt.rcParams["pdf.fonttype"] = 42
-    plt.rcParams["svg.hashsalt"] = "figkit"
-    plt.rcParams["ps.fonttype"] = 42
+    chosen, font_chain, glyph = apply_font(plt, label_text, weights=weights, requested=font)
     rect = list(axes_rect or AXES_RECT)
 
     groups = [s["group"] for s in summary]
@@ -336,13 +434,17 @@ def render(png_path, pdf_path, summary, *, y_label, groups_label="Group",
     widest_pt = max(len(part) for lab in tick_labels for part in lab.split("\n")) * 0.55 * tick_fs
     slot_mm = rect[2] * width_mm / max(k, 1)
     tight = widest_pt / 72.0 * 25.4 > 0.92 * slot_mm
+    from figlib.lint import lint_figure
+    layout = lint_figure(fig, ax)
     fig.savefig(png_path, dpi=dpi, facecolor="white")
     fig.savefig(pdf_path, facecolor="white",
                 metadata={"CreationDate": None, "ModDate": None})
     plt.close(fig)
     if pre is not None and pre["marks"] != marks:
         raise ValueError("manifest differs from the pre-flight plan")
-    return {"font": chosen, "dpi": dpi, "width_mm": width_mm, "height_mm": height_mm,
+    return {"font": chosen, "font_chain": font_chain, "glyph_coverage": glyph,
+            "layout_lint": layout,
+            "dpi": dpi, "width_mm": width_mm, "height_mm": height_mm,
             "axes_rect": rect, "x_lim": x_lim, "y_lim": [lo, hi],
             "marks": marks, "legend": legend, "tick_labels_tight": bool(tight),
             "face_luminance": [{"group": s["group"], "marker": pal[i % len(pal)]["marker"],

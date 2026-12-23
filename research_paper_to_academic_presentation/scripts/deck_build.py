@@ -10,13 +10,18 @@ import math
 import re
 import sys
 import zipfile
+import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
 
-from pptx import Presentation
-from pptx.util import Emu, Pt
-from pptx.dml.color import RGBColor
-from pptx.enum.text import PP_ALIGN, MSO_ANCHOR, MSO_AUTO_SIZE
+try:  # guarded so the pure-Python checks (text fit, OOXML structure) run without python-pptx
+    from pptx import Presentation
+    from pptx.util import Emu, Pt
+    from pptx.dml.color import RGBColor
+    from pptx.enum.text import PP_ALIGN, MSO_ANCHOR, MSO_AUTO_SIZE
+except Exception as _pptx_error:  # reported by the caller as MISSING_DEPENDENCY
+    Presentation = Emu = Pt = RGBColor = PP_ALIGN = MSO_ANCHOR = MSO_AUTO_SIZE = None
+    PPTX_IMPORT_ERROR = '%s: %s' % (type(_pptx_error).__name__, _pptx_error)
 from PIL import Image
 from pdf_extract import is_caption_start, norm as norm_, split_row_line
 
@@ -145,6 +150,197 @@ def template_parts_identity(template_path, deck_path):
     except Exception as e:
         return False, ['comparison unavailable: %s' % e], []
 
+def _local(tag):
+    return str(tag).rsplit('}', 1)[-1] if '}' in str(tag) else str(tag)
+
+
+OOXML_REQUIRED = ('[Content_Types].xml', '_rels/.rels', 'ppt/presentation.xml',
+                  'ppt/_rels/presentation.xml.rels')
+
+
+def validate_ooxml(path):
+    """Structural check of the saved OOXML package: zip integrity, required
+    parts, XML well-formedness, content types, every internal relationship
+    target present, shape ids unique per part, sldIdLst ids unique/ordered and
+    matching the slide parts, and r:id references resolvable.  Runs right after
+    every save so a broken package is reported instead of shipped."""
+    rep = {'ok': False, 'errors': [], 'checks': {}, 'slide_count': 0, 'part_count': 0}
+    check_names = ('zip_ok', 'required_parts_ok', 'xml_ok', 'content_types_ok', 'rels_ok',
+                   'shape_ids_unique', 'sld_id_order_ok', 'rel_refs_ok')
+    rep['checks'] = {k: False for k in check_names}
+    try:
+        if not zipfile.is_zipfile(path):
+            rep['errors'].append({'code': 'ZIP_UNREADABLE', 'detail': 'not a zip package'})
+            return rep
+        with zipfile.ZipFile(path) as z:
+            names = sorted(z.namelist())
+            data = {n: z.read(n) for n in names}
+    except Exception as e:
+        rep['errors'].append({'code': 'ZIP_UNREADABLE', 'detail': '%s: %s' % (type(e).__name__, e)})
+        return rep
+    rep['part_count'] = len(names)
+    rep['checks']['zip_ok'] = True
+    names_set = set(names)
+    missing = [p for p in OOXML_REQUIRED if p not in names_set]
+    if missing:
+        rep['errors'].append({'code': 'REQUIRED_PART_MISSING', 'detail': ', '.join(missing)})
+    rep['checks']['required_parts_ok'] = not missing
+
+    trees, xml_errors = {}, []
+    for n in names:
+        if n.endswith(('.xml', '.rels')):
+            try:
+                trees[n] = ET.fromstring(data[n])
+            except Exception as e:
+                xml_errors.append({'code': 'XML_UNPARSABLE', 'detail': '%s: %s' % (n, e)})
+    rep['errors'].extend(xml_errors)
+    rep['checks']['xml_ok'] = not xml_errors
+
+    # --- content types: every part must have an Override or a Default for its extension
+    ct_errors = []
+    if '[Content_Types].xml' in trees:
+        defaults, overrides = {}, set()
+        for el in trees['[Content_Types].xml'].iter():
+            ln = _local(el.tag)
+            if ln == 'Default':
+                defaults[(el.get('Extension') or '').lower()] = el.get('ContentType')
+            elif ln == 'Override':
+                overrides.add(el.get('PartName') or '')
+        for n in names:
+            if n == '[Content_Types].xml' or n.endswith('/'):
+                continue
+            ext = n.rsplit('.', 1)[-1].lower() if '.' in n else ''
+            if '/' + n in overrides or ext in defaults:
+                continue
+            ct_errors.append({'code': 'CONTENT_TYPE_MISSING',
+                              'detail': '%s has neither an Override nor a Default for .%s' % (n, ext)})
+        for pn in overrides:
+            if pn.startswith('/') and pn[1:] not in names_set:
+                ct_errors.append({'code': 'CONTENT_TYPE_ORPHAN',
+                                  'detail': 'Override for missing part %s' % pn})
+    else:
+        ct_errors.append({'code': 'CONTENT_TYPE_MISSING', 'detail': 'no [Content_Types].xml'})
+    rep['errors'].extend(ct_errors)
+    rep['checks']['content_types_ok'] = not ct_errors
+
+    # --- relationship targets: every internal target must exist
+    rel_errors, rel_maps = [], {}
+    rel_ns = 'http://schemas.openxmlformats.org/package/2006/relationships'
+    for n, root in trees.items():
+        if not n.endswith('.rels'):
+            continue
+        if n == '_rels/.rels':
+            source = ''
+        else:
+            d, fn = n.rsplit('/', 1) if '/' in n else ('', n)
+            source = (d[:-len('_rels')] if d.endswith('_rels') else d) + fn[:-len('.rels')]
+        rmap = {}
+        for el in root.iter():
+            if _local(el.tag) != 'Relationship':
+                continue
+            rid, target = el.get('Id') or '', el.get('Target') or ''
+            if (el.get('TargetMode') or '').lower() == 'external':
+                continue
+            if target.startswith('/'):
+                resolved = target.lstrip('/')
+            else:
+                base = source.rsplit('/', 1)[0] if '/' in source else ''
+                resolved = (base + '/' + target) if base else target
+            resolved = '/'.join(p for p in resolved.split('/') if p not in ('', '.'))
+            while '/../' in resolved:
+                resolved = re.sub(r'[^/]+/\.\./', '', resolved, count=1)
+            rmap[rid] = resolved
+            if resolved not in names_set:
+                rel_errors.append({'code': 'REL_TARGET_MISSING',
+                                   'detail': '%s %s -> %s (missing)' % (n, rid, resolved)})
+        rel_maps[source] = rmap
+    rep['errors'].extend(rel_errors)
+    rep['checks']['rels_ok'] = not rel_errors
+
+    # --- r:id / r:embed references in slide XML resolve through the slide rels
+    ref_errors = []
+    for n, root in trees.items():
+        if not re.match(r'^ppt/slides/slide\d+\.xml$', n):
+            continue
+        rmap = rel_maps.get(n, {})
+        for el in root.iter():
+            for k, v in el.attrib.items():
+                if k.startswith('{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'):
+                    if v and v not in rmap:
+                        ref_errors.append({'code': 'REL_REF_MISSING',
+                                           'detail': '%s references r:%s=%s with no relationship'
+                                           % (n, _local(k), v)})
+    rep['errors'].extend(ref_errors)
+    rep['checks']['rel_refs_ok'] = not ref_errors
+
+    # --- shape ids unique within each slide/layout/master part
+    dup_errors = []
+    for n in names:
+        if not re.match(r'^ppt/(slides/slide|slideLayouts/slideLayout|slideMasters/slideMaster)\d+\.xml$', n):
+            continue
+        seen = {}
+        for el in trees.get(n, ET.Element('x')).iter():
+            if _local(el.tag) != 'cNvPr':
+                continue
+            sid = el.get('id')
+            if sid is None:
+                continue
+            if not str(sid).isdigit():
+                dup_errors.append({'code': 'SHAPE_ID_INVALID', 'detail': '%s cNvPr id=%r' % (n, sid)})
+            elif sid in seen:
+                dup_errors.append({'code': 'SHAPE_ID_DUPLICATE',
+                                   'detail': '%s cNvPr id=%s used more than once' % (n, sid)})
+            seen[sid] = True
+    rep['errors'].extend(dup_errors)
+    rep['checks']['shape_ids_unique'] = not dup_errors
+
+    # --- sldIdLst: unique ids, references to slide parts, and slide order
+    order_errors, slide_order = [], []
+    sld_ids = []
+    pres = trees.get('ppt/presentation.xml')
+    if pres is not None:
+        lst = next((el for el in pres.iter() if _local(el.tag) == 'sldIdLst'), None)
+        if lst is not None:
+            sld_ids = [el for el in lst if _local(el.tag) == 'sldId']
+        prs_rels = rel_maps.get('ppt/presentation.xml', {})
+        ids = [el.get('id') for el in sld_ids]
+        if len(ids) != len(set(ids)):
+            order_errors.append({'code': 'SLDID_DUPLICATE', 'detail': 'sldId ids %s' % ids})
+        if ids and not all(str(x).isdigit() for x in ids):
+            order_errors.append({'code': 'SLDID_INVALID', 'detail': 'non-integer sldId %s' % ids})
+        elif [int(x) for x in ids] != sorted(int(x) for x in ids):
+            order_errors.append({'code': 'SLDID_ORDER', 'detail': 'sldId ids not increasing: %s' % ids})
+        for el in sld_ids:
+            # sldId carries BOTH id="256" and r:id="rIdN"; the relationship id is
+            # the namespaced one (local name alone would pick the numeric id)
+            rid = next((v for k, v in el.attrib.items()
+                        if k.startswith('{http://schemas.openxmlformats.org/officeDocument/2006/'
+                                        'relationships}') and _local(k) == 'id'), '')
+            tgt = prs_rels.get(rid)
+            if not tgt:
+                order_errors.append({'code': 'SLDID_REL_MISSING',
+                                     'detail': 'sldId r:id=%s has no relationship' % rid})
+            else:
+                slide_order.append(tgt)
+        slide_parts = sorted((n for n in names if re.match(r'^ppt/slides/slide\d+\.xml$', n)),
+                             key=lambda s: int(re.search(r'(\d+)\.xml$', s).group(1)))
+        if sorted(slide_order) != slide_parts:
+            order_errors.append({'code': 'SLIDE_ORDER_MISMATCH',
+                                 'detail': 'sldIdLst targets %s vs slide parts %s'
+                                 % (slide_order, slide_parts)})
+        elif slide_order != slide_parts:
+            order_errors.append({'code': 'SLDID_ORDER',
+                                 'detail': 'sldIdLst order %s != slide part order %s'
+                                 % (slide_order, slide_parts)})
+    else:
+        order_errors.append({'code': 'REQUIRED_PART_MISSING', 'detail': 'ppt/presentation.xml absent'})
+    rep['errors'].extend(order_errors)
+    rep['checks']['sld_id_order_ok'] = not order_errors
+    rep['slide_count'] = len(sld_ids)
+    rep['ok'] = not rep['errors']
+    return rep
+
+
 # --------------------------------------------------------------------------- text helpers
 
 def text_w(text, size_pt):
@@ -185,17 +381,124 @@ def write_frame(shape, paragraphs, size_pt, color=None, bold=False, align=None,
                 r.font.color.rgb = color
     return tf
 
+def est_text_height(paragraphs, size, box_w, bullet=False, line_factor=1.35):
+    """Estimated wrapped height (EMU) of paragraphs at a font size."""
+    usable_w = max(1, box_w - 182880)
+    return sum((max(1, math.ceil(text_w(('• ' if bullet else '') + t, size) / usable_w))
+                * size * 12700 * line_factor + size * 12700 * 0.35) for t in paragraphs)
+
+
 def fit_size(paragraphs, box_w, box_h, max_pt, min_pt=10, bullet=False, line_factor=1.35):
     """Largest font size (pt) whose estimated wrapped text fits the box."""
-    usable_w, usable_h = box_w - 182880, box_h - 91440
+    usable_h = box_h - 91440
     size = max_pt
     while size >= min_pt:
-        h = sum((max(1, math.ceil(text_w(('• ' if bullet else '') + t, size) / max(1, usable_w)))
-                 * size * 12700 * line_factor + size * 12700 * 0.35) for t in paragraphs)
-        if h <= usable_h:
+        if est_text_height(paragraphs, size, box_w, bullet, line_factor) <= usable_h:
             return size
         size -= 1
     return min_pt
+
+
+def fit_size_report(paragraphs, box_w, box_h, max_pt, min_pt=12, bullet=False,
+                    line_factor=1.35):
+    """Shrink to the readable floor, then say what happened.
+
+    Returns size, estimated lines and fit_action:
+      'fits'                       - already fits at max_pt
+      'shrunk_to_<n>pt'            - shrunk within [min_pt, max_pt]
+      'overflow_at_min_pt_needs_split' - still too tall at min_pt (never smaller)
+    """
+    size = fit_size(paragraphs, box_w, box_h, max_pt, min_pt, bullet, line_factor)
+    usable_h = box_h - 91440
+    est_h = est_text_height(paragraphs, size, box_w, bullet, line_factor)
+    fits = est_h <= usable_h
+    lines = sum(max(1, math.ceil(text_w(('• ' if bullet else '') + t, size)
+                                 / max(1, box_w - 182880))) for t in paragraphs)
+    if not fits:
+        action = 'overflow_at_min_pt_needs_split'
+    elif size >= max_pt:
+        action = 'fits'
+    else:
+        action = 'shrunk_to_%dpt' % size
+    return {'size': size, 'max_pt': max_pt, 'min_pt': min_pt, 'fits': fits,
+            'overflow': not fits, 'estimated_lines': lines,
+            'estimated_height': int(est_h), 'box_height': int(box_h), 'fit_action': action}
+
+
+def split_text_chunks(paragraphs, box_w, box_h, max_pt, min_pt=12, bullet=False,
+                      line_factor=1.35):
+    """Split paragraphs into chunks that each fit at min_pt (used only when the
+    slide budget has a free slot; the builder never squeezes below min_pt)."""
+    chunks, cur = [], []
+    for p in paragraphs:
+        trial = cur + [p]
+        if cur and not fit_size_report(trial, box_w, box_h, max_pt, min_pt,
+                                       bullet, line_factor)['fits']:
+            chunks.append(cur)
+            cur = [p]
+        else:
+            cur = trial
+    if cur:
+        chunks.append(cur)
+    return chunks or [list(paragraphs)]
+
+
+def split_overflow_specs(plan_json, box_w, box_h, max_total, lang='en'):
+    """Plan-mode overflow policy: shrink to the readable floor first, then use
+    any free slide slot to split a text-only slide into continuation pages.
+    Every decision is recorded as fit_action; a slide that still overflows at
+    min_pt keeps its honest 'overflow_at_min_pt_needs_split' flag."""
+    specs = list(plan_json.get('slides') or [])
+    out, events, spare = [], [], max(0, int(max_total) - len(specs))
+    cont = '（续）' if lang == 'zh' else ' (cont.)'
+    for i, sp in enumerate(specs):
+        sp = dict(sp)
+        bullets = [str(b) for b in (sp.get('bullets') or []) if str(b).strip()]
+        if not bullets or sp.get('table') or sp.get('figure_crop'):
+            if bullets:
+                events.append({'slide': i + 1, 'fit_action': 'fits_with_graphic',
+                               'split_into': 1})
+            out.append(sp)
+            continue
+        rep = fit_size_report(bullets, box_w, box_h, 22, 12, bullet=True)
+        if rep['fit_action'] != 'overflow_at_min_pt_needs_split' or spare <= 0:
+            events.append({'slide': i + 1, 'fit_action': rep['fit_action'],
+                           'font_pt': rep['size'], 'estimated_lines': rep['estimated_lines'],
+                           'split_into': 1})
+            out.append(sp)
+            continue
+        chunks = split_text_chunks(bullets, box_w, box_h, 22, 12, bullet=True)
+        if len(chunks) == 1:
+            events.append({'slide': i + 1, 'fit_action': rep['fit_action'],
+                           'font_pt': rep['size'], 'estimated_lines': rep['estimated_lines'],
+                           'split_into': 1})
+            out.append(sp)
+            continue
+        allowed = spare + 1
+        if len(chunks) > allowed:          # merge the tail so the budget is respected
+            head, tail = chunks[:allowed - 1], chunks[allowed - 1:]
+            chunks = head + [[p for c in tail for p in c]]
+        parts = len(chunks)
+        spare -= parts - 1
+        secs = sp.get('seconds')
+        part_secs = None
+        if isinstance(secs, int) and not isinstance(secs, bool) and secs >= 0:
+            part_secs = split_seconds(secs, [max(1, sum(len(p) for p in c)) for c in chunks])
+        for k, chunk in enumerate(chunks):
+            part = dict(sp)
+            part['bullets'] = chunk
+            if k:
+                part['title'] = str(sp.get('title') or '') + cont
+                part['subtitle'] = ''
+            if part_secs is not None:
+                part['seconds'] = part_secs[k]
+            out.append(part)
+        events.append({'slide': i + 1, 'fit_action': 'split_into_%d' % parts,
+                       'font_pt': 12, 'estimated_lines': rep['estimated_lines'],
+                       'split_into': parts,
+                       'chunks': [len(c) for c in chunks]})
+    return {'plan': dict(plan_json, slides=out), 'events': events,
+            'split_count': sum(e.get('split_into', 1) - 1 for e in events)}
 
 def remove_all_slides(prs):
     while len(prs.slides._sldIdLst) > 0:
@@ -230,6 +533,13 @@ def box_for(body_ph, tpl, slide=None):
         return {'x': body_ph['x'], 'y': body_ph['y'], 'w': body_ph['w'], 'h': body_ph['h']}
     return {'x': int(tpl.width * 0.05), 'y': int(tpl.height * 0.22),
             'w': int(tpl.width * 0.90), 'h': int(tpl.height * 0.66)}
+
+
+def plan_text_box(tpl):
+    """Body box a plan text slide will use (for pre-build overflow splitting)."""
+    lay = tpl.pick_layout('findings')
+    ph = next((p for p in lay['placeholders'] if p['kind'] == 'body'), None)
+    return box_for(ph, tpl)
 
 # --------------------------------------------------------------------------- tables / figures
 
@@ -318,17 +628,17 @@ def add_figure_picture(slide, box, png_bytes, caption, kind, lang='en'):
     return pic
 
 
-def lead_strip(slide, box, texts, max_pt=18, min_pt=11):
+def lead_strip(slide, box, texts, max_pt=18, min_pt=12):
     """Slim textbox at the top of a plan-mode content box: lead-in bullets
     that share a slide with a table or figure crop stay above the graphic
     instead of being written into the same area or dropped."""
     w = max(1, box['w'] - 182880)
     lines = sum(max(1, math.ceil(text_w(t, 18) / w)) for t in texts)
     h = int(min(box['h'] * 0.35, max(360000, lines * 18 * 12700 * 2.2 + 80000)))
+    rep = fit_size_report(texts, box['w'], h, max_pt, min_pt, bullet=True)
     tb = slide.shapes.add_textbox(Emu(box['x']), Emu(box['y']), Emu(box['w']), Emu(h))
-    write_frame(tb, texts, fit_size(texts, box['w'], h, max_pt, min_pt, bullet=True),
-                space_after_pt=6, line_spacing=1.05)
-    return h
+    write_frame(tb, texts, rep['size'], space_after_pt=6, line_spacing=1.05)
+    return h, rep
 
 # --------------------------------------------------------------------------- notes / titles / timing
 
@@ -421,12 +731,19 @@ REFRAME = {'question': ('Research question', '研究问题'),
            'limit': ('Scope and limits of the evidence', '证据的适用范围与限制')}
 
 def claim_title(c, lang='en'):
+    """Slide title: the source's own conclusion sentence where one exists
+    (question/method/result/limit); table/figure pages keep the printed label
+    plus caption.  Topic-only labels ('Methods', 'Limitations') are only a
+    fallback when the claim has no sentence at all."""
     if not c:
         return ''
     k = c.get('kind', '')
-    if k in REFRAME:
-        return short_title(c.get('quote', '')) or REFRAME[k][1 if lang == 'zh' else 0] \
-            if k == 'question' else REFRAME[k][1 if lang == 'zh' else 0]
+    limit = 60 if lang == 'zh' else 90
+    if k in ('question', 'method', 'result', 'limit'):
+        q = short_title(c.get('quote') or '', limit)
+        if q:
+            return q
+        return REFRAME[k][1 if lang == 'zh' else 0]
     if k in ('table', 'figure'):
         return short_title('%s: %s' % (c.get('label', k.title()), c.get('title') or 'reported values'))
     return short_title(c.get('title') or 'Claim')
@@ -490,11 +807,12 @@ def _open_slide(prs, tpl, lay_role):
 
 def _set_title(title_ph, text, size=24, center=False, max_pt=None, min_pt=20):
     if title_ph is None or not text:
-        return
+        return None
     size = fit_size([text], int(title_ph.width), int(title_ph.height),
                     max_pt or size, min_pt) if max_pt else size
     write_frame(title_ph, [text], size, bold=True,
                 align=PP_ALIGN.CENTER if center else None, line_spacing=1.0)
+    return size
 
 def _textbox(slide, x, y, w, h, texts, size, color=None):
     tb = slide.shapes.add_textbox(Emu(x), Emu(y), Emu(w), Emu(h))
@@ -554,6 +872,8 @@ def build_deck(plan, claims, workorder, tpl, out_pptx, pdf, title_front, lang='e
         box = box_for(body_ph, tpl, slide)
         nh = next_hint_for(role, plan[pi + 1][0] if pi + 1 < n else None, lang)
         title_text, notes, c = '', '', cs[0] if cs else None
+        fit_info = {'fit_action': 'fits', 'font_pt': None, 'fit_overflow': False,
+                    'estimated_lines': 0, 'title_pt': None}
         if role == 'opening':
             if c is None and title_front:
                 c = {'kind': 'doc_title', 'title': title_front[0], 'quote': title_front[0],
@@ -629,12 +949,16 @@ def build_deck(plan, claims, workorder, tpl, out_pptx, pdf, title_front, lang='e
                     if disclaimer not in texts:
                         texts.append(disclaimer)
                 if texts:
+                    rep = fit_size_report(texts, box['w'], box['h'], 22, 12, bullet=True)
+                    fit_info.update({'fit_action': rep['fit_action'], 'font_pt': rep['size'],
+                                     'fit_overflow': rep['overflow'],
+                                     'estimated_lines': rep['estimated_lines']})
                     if body_sh is not None:
-                        size = fit_size(texts, box['w'], box['h'], 22, 12, bullet=True)
-                        write_frame(body_sh, texts, size, space_after_pt=8, line_spacing=1.05)
+                        write_frame(body_sh, texts, rep['size'], space_after_pt=8,
+                                    line_spacing=1.05)
                     else:
                         _textbox(slide, box['x'], box['y'], box['w'], box['h'], texts,
-                                 fit_size(texts, box['w'], box['h'], 22, 12))
+                                 rep['size'])
                 notes = make_notes(c, nh, sec, lang, context_claim=context_c,
                                    limit_sentences=(limit_sents if role == 'closing' else None),
                                    no_significance=(role == 'closing' and no_sig))
@@ -653,9 +977,14 @@ def build_deck(plan, claims, workorder, tpl, out_pptx, pdf, title_front, lang='e
         if not slide.has_notes_slide or not slide.notes_slide.notes_text_frame.text.strip():
             slide.notes_slide.notes_text_frame.text = notes
         slides_info.append({'slide': pi + 1, 'role': role, 'layout': lay['name'],
-                            'title': title_text, 'seconds': sec, 'notes': notes, 'bullets': []})
+                            'title': title_text, 'seconds': sec, 'notes': notes, 'bullets': [],
+                            'fit_action': fit_info['fit_action'],
+                            'font_pt': fit_info['font_pt'],
+                            'fit_overflow': fit_info['fit_overflow'],
+                            'estimated_lines': fit_info['estimated_lines']})
     prs.save(out_pptx)
-    return secs, slides_info
+    ooxml = validate_ooxml(out_pptx)
+    return secs, slides_info, ooxml
 
 def build_deck_from_plan(plan, workorder, tpl, out_pptx, pdf):
     """Agent co-authoring mode: plan.json drives every slide (title, bullets,
@@ -692,23 +1021,44 @@ def build_deck_from_plan(plan, workorder, tpl, out_pptx, pdf):
         tbl = sp.get('table') or {}
         crop = sp.get('figure_crop') or {}
         content = dict(box)
+        fit = {'fit_action': 'fits', 'font_pt': None, 'fit_overflow': False,
+               'estimated_lines': 0, 'max_pt': None, 'min_pt': 12}
+        table_fit = None
         if bullets:
             if tbl or crop:
                 # bullets share the slide with a table/figure: give them a strip
                 # above it; never write them into the graphic's own area
-                strip_h = lead_strip(slide, box, bullets)
+                strip_h, strip_rep = lead_strip(slide, box, bullets)
+                fit.update({'fit_action': strip_rep['fit_action'],
+                            'font_pt': strip_rep['size'],
+                            'fit_overflow': strip_rep['overflow'],
+                            'estimated_lines': strip_rep['estimated_lines'],
+                            'max_pt': strip_rep['max_pt'], 'min_pt': strip_rep['min_pt']})
                 content = {'x': box['x'], 'y': box['y'] + strip_h + 60000, 'w': box['w'],
                            'h': max(200000, box['h'] - strip_h - 60000)}
             elif body_sh is not None:
-                write_frame(body_sh, bullets, fit_size(bullets, box['w'], box['h'], 22, 12, bullet=True),
-                            space_after_pt=8, line_spacing=1.05)
+                rep = fit_size_report(bullets, box['w'], box['h'], 22, 12, bullet=True)
+                fit.update({'fit_action': rep['fit_action'], 'font_pt': rep['size'],
+                            'fit_overflow': rep['overflow'],
+                            'estimated_lines': rep['estimated_lines'],
+                            'max_pt': rep['max_pt'], 'min_pt': rep['min_pt']})
+                write_frame(body_sh, bullets, rep['size'], space_after_pt=8, line_spacing=1.05)
             else:
-                _textbox(slide, box['x'], box['y'], box['w'], box['h'], bullets,
-                         fit_size(bullets, box['w'], box['h'], 22, 12))
+                rep = fit_size_report(bullets, box['w'], box['h'], 22, 12, bullet=True)
+                fit.update({'fit_action': rep['fit_action'], 'font_pt': rep['size'],
+                            'fit_overflow': rep['overflow'],
+                            'estimated_lines': rep['estimated_lines'],
+                            'max_pt': rep['max_pt'], 'min_pt': rep['min_pt']})
+                _textbox(slide, box['x'], box['y'], box['w'], box['h'], bullets, rep['size'])
         if tbl:
-            add_native_table(slide, content, [[str(c) for c in r] for r in (tbl.get('rows') or [])],
-                             str(tbl.get('label') or 'Table'), str(tbl.get('title') or ''), tpl,
-                             header=[str(h) for h in (tbl.get('header') or [])])
+            rows_in = [[str(c) for c in r] for r in (tbl.get('rows') or [])]
+            _, tbl_h = add_native_table(slide, content, rows_in,
+                                        str(tbl.get('label') or 'Table'), str(tbl.get('title') or ''), tpl,
+                                        header=[str(h) for h in (tbl.get('header') or [])])
+            needed = 380000 * (len(rows_in) + 1) + 40000
+            table_fit = {'rows_including_header': len(rows_in) + 1, 'needed_height': needed,
+                         'box_height': content['h'],
+                         'fit_action': 'fits' if needed <= content['h'] else 'table_height_clipped'}
         if crop:
             try:
                 add_figure_picture(slide, content, pdf.crop_png(int(crop.get('page', 1)), crop.get('bbox')),
@@ -725,6 +1075,12 @@ def build_deck_from_plan(plan, workorder, tpl, out_pptx, pdf):
         slide.notes_slide.notes_text_frame.text = notes
         slides_info.append({'slide': pi + 1, 'role': role, 'layout': lay['name'],
                             'title': title_text, 'seconds': secs[pi], 'notes': notes,
-                            'bullets': [{'text': b} for b in bullets]})
+                            'bullets': [{'text': b} for b in bullets],
+                            'fit_action': fit['fit_action'], 'font_pt': fit['font_pt'],
+                            'fit_overflow': fit['fit_overflow'],
+                            'estimated_lines': fit['estimated_lines'],
+                            'fit_max_pt': fit['max_pt'], 'fit_min_pt': fit['min_pt'],
+                            'table_fit': table_fit})
     prs.save(out_pptx)
-    return secs, slides_info, figure_errors
+    ooxml = validate_ooxml(out_pptx)
+    return secs, slides_info, figure_errors, ooxml

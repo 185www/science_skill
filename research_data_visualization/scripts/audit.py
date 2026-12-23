@@ -615,6 +615,31 @@ def _group_expect(keep, order, scale, error):
     return expect, want_order
 
 
+def _load_stats(out, res, issues):
+    """Read stats.json (single source of drawn statistics) and check its header."""
+    name = res.get("stats_file") or "stats.json"
+    path = out / name
+    if not path.is_file():
+        issues.append("stats.json missing")
+        return None
+    try:
+        st = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        issues.append("stats.json is not valid JSON")
+        return None
+    if not isinstance(st, dict):
+        issues.append("stats.json is not a JSON object")
+        return None
+    if st.get("schema") != "stats/v1":
+        issues.append("stats.json schema %r != 'stats/v1'" % st.get("schema"))
+    if st.get("case_id") != res.get("case_id"):
+        issues.append("stats.json case_id %r != %r" % (st.get("case_id"), res.get("case_id")))
+    kind = (res.get("settings") or {}).get("kind")
+    if st.get("kind") != kind:
+        issues.append("stats.json kind %r != %r" % (st.get("kind"), kind))
+    return st
+
+
 def _check_qa_common(qa, issues):
     if qa.get("clipped_marks"):
         issues.append("qa reports clipped marks")
@@ -625,6 +650,16 @@ def _check_qa_common(qa, issues):
     if qa.get("file_sizes") and any(not v["exists"] or not v["bytes"]
                                     for v in qa["file_sizes"].values()):
         issues.append("qa reports a missing or empty artifact")
+    lims = [str(x) for x in (qa.get("limitations") or [])]
+    lint = qa.get("layout_lint")
+    if isinstance(lint, dict) and lint.get("ok") is False \
+            and not any("layout lint" in x for x in lims):
+        issues.append("qa layout_lint reports issues but they are not disclosed in limitations")
+    glyph = qa.get("glyph_coverage")
+    if isinstance(glyph, dict) and glyph.get("missing") \
+            and not any("missing glyph" in x for x in lims):
+        issues.append("qa glyph_coverage reports missing glyphs but they are not disclosed "
+                      "in limitations")
 
 
 def _audit_group(input_path, res, out, st, header, rows):
@@ -679,6 +714,23 @@ def _audit_group(input_path, res, out, st, header, rows):
         if s.get("err_def") != error:
             issues.append("%s: err_def %r != %r" % (g, s.get("err_def"), error))
 
+    stats = _load_stats(out, res, issues)
+    if stats is not None:
+        sg = {s.get("group"): s for s in (stats.get("groups") or []) if isinstance(s, dict)}
+        if set(sg) != set(expect):
+            issues.append("stats.json groups differ from independent recount")
+        for g, e in expect.items():
+            s = sg.get(g)
+            if s is None:
+                continue
+            for key in ("n", "mean", "sd", "sem", "err"):
+                want, have = e[key], s.get(key)
+                if key == "n":
+                    if have != want:
+                        issues.append("stats.json %s: n %r != %r" % (g, have, want))
+                elif ((have is None) != (want is None)
+                      or (have is not None and not _close(have, want))):
+                    issues.append("stats.json %s: %s %r != %r" % (g, key, have, want))
     qa = json.loads((out / str(res.get("qa", "export.json"))).read_text(encoding="utf-8"))
     defs = qa.get("definitions") or {}
     axis_unit = defs.get("axis_units") or st.get("scale_unit") or st.get("unit") or ""
@@ -774,6 +826,22 @@ def _audit_box(input_path, res, out, st, header, rows):
             if not _close(got_v, e[key]):
                 issues.append("%s: marks %s %r != %r" % (g, key, got_v, e[key]))
 
+    stats = _load_stats(out, res, issues)
+    if stats is not None:
+        sg = {s.get("group"): s for s in (stats.get("groups") or []) if isinstance(s, dict)}
+        if set(sg) != set(expect):
+            issues.append("stats.json box groups differ from independent recount")
+        for g, e in expect.items():
+            s = sg.get(g)
+            if s is None:
+                continue
+            for key in ("n", "min", "q1", "median", "q3", "max", "iqr"):
+                have, want = s.get(key), e[key]
+                if key == "n":
+                    if have != want:
+                        issues.append("stats.json %s: n %r != %r" % (g, have, want))
+                elif not _close(have, want):
+                    issues.append("stats.json %s: %s %r != %r" % (g, key, have, want))
     qa = json.loads((out / str(res.get("qa", "export.json"))).read_text(encoding="utf-8"))
     defs = qa.get("definitions") or {}
     axis_unit = defs.get("axis_units") or st.get("scale_unit") or st.get("unit") or ""
@@ -862,6 +930,17 @@ def _audit_hist(input_path, res, out, st, header, rows):
         issues.append("bin counts %d do not sum to the plotted rows %d"
                       % (sum(counts), len(keep)))
 
+    stats = _load_stats(out, res, issues)
+    if stats is not None:
+        sh = stats.get("histogram") or {}
+        if sh.get("counts") != counts:
+            issues.append("stats.json histogram counts differ from independent recount")
+        if sh.get("total_count") != len(keep):
+            issues.append("stats.json histogram total_count %r != %d"
+                          % (sh.get("total_count"), len(keep)))
+        if [round(float(e), 12) for e in (sh.get("bin_edges") or [])] != \
+                [round(float(e), 12) for e in edges]:
+            issues.append("stats.json histogram bin edges differ from independent recount")
     qa = json.loads((out / str(res.get("qa", "export.json"))).read_text(encoding="utf-8"))
     defs = qa.get("definitions") or {}
     _check_qa_common(qa, issues)
@@ -981,6 +1060,27 @@ def _audit_heatmap(input_path, res, out, st, header, rows):
                 if not _close(got_r, want):
                     issues.append("%s/%s: marks r %r != %r" % (rn, cn, got_r, want))
 
+    stats = _load_stats(out, res, issues)
+    if stats is not None:
+        if stats.get("variables") != names:
+            issues.append("stats.json variables differ from independent recount")
+        sgot = {(d.get("row_var"), d.get("col_var")): d
+                for d in (stats.get("correlations") or []) if isinstance(d, dict)}
+        if len(sgot) != len(names) ** 2:
+            issues.append("stats.json correlations entries %d != cells %d"
+                          % (len(sgot), len(names) ** 2))
+        for i, rn in enumerate(names):
+            for j, cn in enumerate(names):
+                d = sgot.get((rn, cn))
+                if d is None:
+                    issues.append("stats.json missing correlation cell %s/%s" % (rn, cn))
+                    continue
+                want, have = matrix[i][j], d.get("r")
+                if (want is None) != (have is None) or (
+                        want is not None and not _close(have, want)):
+                    issues.append("stats.json %s/%s: r %r != %r" % (rn, cn, have, want))
+                if d.get("n") != ns[i][j]:
+                    issues.append("stats.json %s/%s: n %r != %r" % (rn, cn, d.get("n"), ns[i][j]))
     qa = json.loads((out / str(res.get("qa", "export.json"))).read_text(encoding="utf-8"))
     _check_qa_common(qa, issues)
     want_texts = list(names)
@@ -1134,6 +1234,25 @@ def _audit_panels(input_path, res, out, st, header, rows):
         if not _close(yv, num(m.get("raw_y")), rel=1e-12, abs_tol=1e-12):
             issues.append("marks row %d y != raw_y" % i)
 
+    stats = _load_stats(out, res, issues)
+    if stats is not None:
+        exp_panel, exp_series = {}, {}
+        for e in expected:
+            exp_panel[e["panel"]] = exp_panel.get(e["panel"], 0) + 1
+            exp_series[e["series"]] = exp_series.get(e["series"], 0) + 1
+        got_panel = {d.get("panel"): d.get("n")
+                     for d in (stats.get("points_by_panel") or []) if isinstance(d, dict)}
+        got_series = {d.get("series"): d.get("n")
+                      for d in (stats.get("points_by_series") or []) if isinstance(d, dict)}
+        if got_panel != exp_panel:
+            issues.append("stats.json points_by_panel %r != independent %r"
+                          % (got_panel, exp_panel))
+        if got_series != exp_series:
+            issues.append("stats.json points_by_series %r != independent %r"
+                          % (got_series, exp_series))
+        if stats.get("n_points") != len(expected):
+            issues.append("stats.json n_points %r != %d"
+                          % (stats.get("n_points"), len(expected)))
     qa = json.loads((out / str(res.get("qa", "export.json"))).read_text(encoding="utf-8"))
     if qa.get("pairs_checked") != len(expected):
         issues.append("qa pairs_checked %r != %d" % (qa.get("pairs_checked"), len(expected)))

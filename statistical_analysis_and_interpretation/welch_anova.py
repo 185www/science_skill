@@ -8,16 +8,19 @@ import argparse
 from pathlib import Path
 
 from d2_common import (VERSION, ARM_CANDIDATES, UNIT_CANDIDATES, VALUE_CANDIDATES,
-                       SkillFailure, adjust_pvalues, brown_forsythe, clean_grouped, copy_self,
+                       SkillFailure, adjust_pvalues, aggregate_check, apply_verify,
+                       brown_forsythe, build_assumptions, build_comparison, build_plan,
+                       clean_grouped, conclusion_consistency, copy_self, data_quality,
                        describe, effect_size, find_input, fmt, is_missing, kruskal_wallis,
-                       load_case, mean, median, parse_contract, read_input, resolve_columns,
-                       resolve_unit, sample_var, shapiro_wilk, student_t, t_ppf,
-                       t_sf_two_sided, to_float, us, write_group_svg,
+                       load_case, mean, median, parse_contract, read_input, reconcile_tests,
+                       resolve_columns, resolve_unit, sample_var, shapiro_wilk, student_t,
+                       summarize_effect, t_ppf, t_sf_two_sided, to_float, us, write_group_svg,
                        unit_phrase, f_sf, welch_t, write_audit_files, write_failed_result,
                        write_json, write_text)
 
 DEFAULT_CONTRACT = {"analysis": "anova.json", "report": "report.md",
-                    "audit": "audit.json", "plots": "group_plot.svg", "script": "welch_anova.py"}
+                    "audit": "audit.json", "plots": "group_plot.svg", "script": "welch_anova.py",
+                    "plan": "analysis_plan.json", "assumptions": "assumptions.json"}
 
 def welch_anova_core(groups, group_order):
     k = len(group_order)
@@ -58,25 +61,35 @@ def welch_anova_core(groups, group_order):
                             "note": "descriptive classical SS effect sizes; Welch F weights "
                                     "n_i/s_i^2 do not partition these SS"}}
 
-def pairwise_welch(groups, ga, gb, ci_level):
+def pairwise_welch(groups, ga, gb, ci_level, post_hoc=False):
     a, b = groups[ga], groups[gb]
     res = welch_t(a, b, ci_level)
     eff = effect_size(a, b, ci_level)
-    out = {"comparison": "%s vs %s" % (gb, ga), "group_a": ga, "group_b": gb,
-           "n_a": res["n_a"], "n_b": res["n_b"], "mean_a": res["mean_a"], "mean_b": res["mean_b"],
+    out = {"id": "pair:%s|%s" % (ga, gb), "comparison": "%s vs %s" % (gb, ga),
+           "group_a": ga, "group_b": gb,
+           "n_a": res["n_a"], "n_b": res["n_b"], "n": res["n_a"] + res["n_b"],
+           "mean_a": res["mean_a"], "mean_b": res["mean_b"],
+           "estimate": res["diff_b_minus_a"],
            "diff_b_minus_a": res["diff_b_minus_a"], "t": res.get("t"), "df": res.get("df"),
-           "p": res.get("p"), "ci_lower": res.get("ci_lower"), "ci_upper": res.get("ci_upper"),
+           "p": res.get("p"), "p_raw": res.get("p"), "p_adjusted": None,
+           "ci_lower": res.get("ci_lower"), "ci_upper": res.get("ci_upper"),
            "cohens_d": eff.get("cohens_d"), "hedges_g": eff.get("hedges_g"),
-           "d_ci_lower": eff.get("d_ci_lower"), "d_ci_upper": eff.get("d_ci_upper")}
+           "d_ci_lower": eff.get("d_ci_lower"), "d_ci_upper": eff.get("d_ci_upper"),
+           "effect_size": summarize_effect(eff), "post_hoc": bool(post_hoc)}
     if res.get("degenerate"):
         out["note"] = res.get("note")
     return out
 
 def build_report(case_id, status, unit, unit_source, anova, descriptives, pairwise, correction,
                  warnings, limitations, group_order, n_total, n_audit_rows, bf, kw, group_col,
-                 value_col, unit_col, meta_file):
+                 value_col, unit_col, meta_file, assumptions_obj=None, plan_obj=None,
+                 reconciliation=None, post_hoc=False, requested_test=None,
+                 primary_test="welch_anova"):
     lines = ["# Welch ANOVA report", "",
              "- case_id: %s" % case_id, "- status: %s" % status,
+             "- test requested: %s; primary omnibus test: %s" % (requested_test, primary_test),
+             "- post hoc: %s" % ("yes - subset comparison, exploratory and downgraded"
+                                 if post_hoc else "no"),
              "- measurement unit: %s (source: %s)" % (unit_phrase(unit), unit_source),
              "- group column: %s; value column: %s" % (group_col, value_col)]
     if unit_col:
@@ -92,7 +105,36 @@ def build_report(case_id, status, unit, unit_source, anova, descriptives, pairwi
             g, d.get("n"), fmt(d.get("mean")) + us(unit), fmt(d.get("sd")), fmt(d.get("se")),
             fmt(d.get("median")), fmt(d.get("q1")), fmt(d.get("q3")),
             fmt(d.get("min")), fmt(d.get("max"))))
+    if assumptions_obj:
+        lines += ["", "## Analysis plan and assumption checks", ""]
+        if plan_obj:
+            lines.append("- planned tests: %s" % "; ".join(
+                "%s (%s)" % (t.get("id"), t.get("test")) for t in plan_obj.get("planned_tests", [])))
+            mult = plan_obj.get("multiplicity", {})
+            lines.append("- multiplicity: %s (family size %s)" % (
+                mult.get("method"), mult.get("family_size")))
+            lines.append("- missing-data rule: %s" % plan_obj.get("missing_data", {}).get("rule"))
+            lines.append("- effect-size definition: %s" % plan_obj.get("effect_size", {}).get("definition"))
+        for chk in assumptions_obj.get("checks", []):
+            val = chk.get("passed")
+            lines.append("- assumption check %s: %s" % (
+                chk.get("check"), "passed" if val is True else
+                "FAILED" if val is False else "not testable"))
+        lines.append("- recommended test: %s; chosen test: %s; assumption-driven switch: %s" % (
+            assumptions_obj.get("recommended_test"), assumptions_obj.get("chosen_test"),
+            "yes" if assumptions_obj.get("assumption_driven_switch") else "no"))
+        lines.append("- selection rule: %s" % assumptions_obj.get("selection_rule"))
+        if reconciliation:
+            lines.append("- planned tests: %s; reported: %s; omitted: %s" % (
+                ", ".join(reconciliation["planned_tests"]),
+                ", ".join(reconciliation["reported_tests"]),
+                ", ".join(reconciliation["omitted_tests"]) or "none"))
     lines += ["", "## Omnibus Welch ANOVA", ""]
+    if primary_test == "kruskal_wallis" and kw and kw.get("H") is not None:
+        lines.append("- PRIMARY (--test auto/kruskal: per-group Shapiro-Wilk rejected "
+                     "normality): Kruskal-Wallis H = %s, df = %s, p = %s"
+                     % (fmt(kw["H"]), fmt(kw["df"]), fmt(kw["p"])))
+        lines.append("- Welch ANOVA is reported as a sensitivity analysis below.")
     if anova.get("F") is None:
         lines.append("- F is null: %s" % anova.get("note"))
     else:
@@ -121,7 +163,17 @@ def build_report(case_id, status, unit, unit_source, anova, descriptives, pairwi
             fmt(pw["cohens_d"]), fmt(pw["hedges_g"])))
     lines += ["", "- CI and Cohen's d/Hedges' g are pointwise (not simultaneous). Games-Howell "
               "p-values are not implemented; pairwise Welch t with the stated correction is "
-              "reported instead.", ""]
+              "reported instead."]
+    for pw in pairwise:
+        if pw.get("conclusion"):
+            lines.append("- %s: raw p=%s, adjusted p=%s, CI [%s, %s] -> %s" % (
+                pw.get("comparison"), fmt(pw.get("p")), fmt(pw.get("adjusted_p")),
+                fmt(pw.get("ci_lower")), fmt(pw.get("ci_upper")),
+                pw["conclusion"].get("conclusion")))
+    if post_hoc:
+        lines.append("- POST HOC: comparisons were restricted to a subset of the cleaned groups; "
+                     "conclusions are exploratory and downgraded.")
+    lines.append("")
     if warnings:
         lines += ["## Warnings", ""] + ["- %s" % w for w in warnings] + [""]
     if limitations:
@@ -144,6 +196,12 @@ def main(argv=None):
     ap.add_argument("--correction", default="holm", choices=("holm", "bh", "bonferroni", "none"))
     ap.add_argument("--kruskal", action="store_true",
                     help="add a Kruskal-Wallis sensitivity check")
+    ap.add_argument("--test", default="welch", choices=("welch", "kruskal", "auto"),
+                    help="primary omnibus test; auto = Kruskal-Wallis when a per-group "
+                         "Shapiro-Wilk check rejects normality (see assumptions.json)")
+    ap.add_argument("--verify", action="store_true",
+                    help="replay the same command into a fresh temp dir and compare every "
+                         "artifact by SHA-256; mismatch rewrites result.json as failed")
     ap.add_argument("--alpha", type=float, default=0.05)
     ap.add_argument("--ci-level", type=float, default=0.95)
     ap.add_argument("--task")
@@ -190,13 +248,42 @@ def main(argv=None):
             warnings.append(no_unit_warning)
         warnings.extend(policy_warnings)
         limitations.extend(policy_warnings)
-        group_order = sorted(groups.keys())
+        all_groups = sorted(groups.keys())
+        group_order = list(all_groups)
+        post_hoc = False
         if args.groups:
             requested = [g.strip() for g in args.groups.split(",") if g.strip()]
             missing = [g for g in requested if g not in groups]
             if missing:
                 limitations.append("requested groups not present after cleaning: %r" % missing)
             group_order = [g for g in requested if g in groups]
+            if set(group_order) != set(all_groups):
+                post_hoc = True
+                msg = ("post hoc: group subset %r selected from %d available groups %r; "
+                       "conclusions are exploratory and downgraded"
+                       % (group_order, len(all_groups), all_groups))
+                limitations.append(msg)
+                warnings.append("post hoc selection: conclusions are exploratory and downgraded")
+        # descriptives + per-group normality for every analysed group
+        descriptives, sw_by_group = {}, {}
+        for g in group_order:
+            d = describe(groups[g], args.ci_level)
+            sw = shapiro_wilk(groups[g])
+            d["shapiro_W"], d["shapiro_p"] = sw.get("W"), sw.get("p")
+            if sw.get("note"):
+                d["shapiro_note"] = sw["note"]
+            descriptives[str(g)] = d
+            sw_by_group[g] = sw
+        bf = brown_forsythe(groups, group_order)
+        norm_failed = [g for g in group_order
+                       if sw_by_group[g].get("p") is not None
+                       and sw_by_group[g]["p"] < args.alpha]
+        recommended = "kruskal_wallis" if norm_failed else "welch_anova"
+        primary_test = ("kruskal_wallis" if recommended == "kruskal_wallis" else "welch_anova") \
+            if args.test == "auto" else ("kruskal_wallis" if args.test == "kruskal"
+                                         else "welch_anova")
+        want_kw = args.kruskal or primary_test == "kruskal_wallis"
+        kw = kruskal_wallis(groups, group_order) if want_kw else None
         if len(group_order) < 3:
             status = "partial"
             anova = {"F": None, "df1": max(len(group_order) - 1, 0), "df2": None, "p": None,
@@ -206,18 +293,24 @@ def main(argv=None):
             limitations.append("Welch ANOVA needs >=3 groups (got %d); use analyze.py "
                                "for a two-group comparison" % len(group_order))
             pairwise = []
-            bf = brown_forsythe(groups, group_order)
-            kw = kruskal_wallis(groups, group_order) if args.kruskal else None
-            descriptives = {str(g): describe(groups[g], args.ci_level) for g in group_order}
         else:
             anova = welch_anova_core(groups, group_order)
-            status = "ok" if not anova.get("degenerate") else "partial"
-            if anova.get("degenerate"):
-                limitations.append("omnibus F is null: %s" % anova.get("note"))
+            if primary_test == "kruskal_wallis":
+                status = "ok" if (kw and kw.get("H") is not None) else "partial"
+                if anova.get("degenerate"):
+                    limitations.append("Welch ANOVA sensitivity F is null: %s" % anova.get("note"))
+                limitations.append("primary omnibus is Kruskal-Wallis; pairwise comparisons are "
+                                   "Welch t with %s correction (a rank-based Dunn test is not "
+                                   "implemented)" % args.correction)
+            else:
+                status = "ok" if not anova.get("degenerate") else "partial"
+                if anova.get("degenerate"):
+                    limitations.append("omnibus F is null: %s" % anova.get("note"))
             pairwise = []
             for i, ga in enumerate(group_order):
                 for gb in group_order[i + 1:]:
-                    pairwise.append(pairwise_welch(groups, ga, gb, args.ci_level))
+                    pairwise.append(pairwise_welch(groups, ga, gb, args.ci_level,
+                                                   post_hoc=post_hoc))
             raw_ps = [pw["p"] for pw in pairwise]
             if any(p is None for p in raw_ps):
                 adjusted = [None] * len(raw_ps)
@@ -226,25 +319,113 @@ def main(argv=None):
                 adjusted = adjust_pvalues(raw_ps, args.correction)
             for pw, adj in zip(pairwise, adjusted):
                 pw["adjusted_p"] = adj
+                pw["p_adjusted"] = adj
                 pw["correction"] = args.correction
-            bf = brown_forsythe(groups, group_order)
-            kw = kruskal_wallis(groups, group_order) if args.kruskal else None
-            descriptives = {}
-            for g in group_order:
-                d = describe(groups[g], args.ci_level)
-                sw = shapiro_wilk(groups[g])
-                d["shapiro_W"], d["shapiro_p"] = sw.get("W"), sw.get("p")
-                if sw.get("note"):
-                    d["shapiro_note"] = sw["note"]
-                descriptives[str(g)] = d
         n_total = sum(len(groups[g]) for g in group_order)
+        # ---------------------------------------------- cleaning quality + plan
+        dq = data_quality(len(body), audit_rows)
+        if dq["exclusion_rate"] > 0.2 and dq["input_rows"]:
+            msg = ("more than 20%% of input rows were excluded during cleaning (%d of %d); "
+                   "inspect the audit trail" % (dq["excluded_rows"], dq["input_rows"]))
+            if msg not in warnings:
+                warnings.append(msg)
+            if msg not in limitations:
+                limitations.append(msg)
+        design_label = "one-way independent groups (Welch ANOVA)"
+        planned_tests = [{"id": "omnibus", "role": "primary", "test": primary_test,
+                          "post_hoc": bool(post_hoc),
+                          "description": "%d-group omnibus comparison (%s)"
+                                         % (len(group_order), ", ".join(str(g) for g in group_order))}]
+        if len(group_order) >= 3:
+            for i, ga in enumerate(group_order):
+                for gb in group_order[i + 1:]:
+                    planned_tests.append({
+                        "id": "pair:%s|%s" % (ga, gb), "role": "pairwise", "test": "welch_t",
+                        "post_hoc": bool(post_hoc),
+                        "description": "%s vs %s (pairwise Welch t, %s correction)"
+                                       % (gb, ga, args.correction)})
+        plan_obj = build_plan(
+            case_id, design_label, args.alpha, args.ci_level, planned_tests,
+            {"method": args.correction, "family_size": max(len(pairwise), 0),
+             "note": ("pairwise Welch t tests over all group pairs; adjusted p-values are "
+                      "reported per comparison" if pairwise else
+                      "no pairwise family computed (fewer than 3 groups)")},
+            {"rule": "complete-case exclusion; missing/non-numeric rows are audited, never imputed",
+             **dq},
+            {"primary": "eta_squared / omega_squared (descriptive classical SS; not a partition "
+                        "of Welch F)",
+             "pairwise": "Cohen's d / Hedges' g with large-sample CI"},
+            hypotheses={"null": "all group means are equal (two-sided omnibus); pairwise means equal",
+                        "alternative": "at least one group mean differs"},
+            seed=None,
+            extras={"column_inference": inference, "within_unit_policy": args.unit_conflict,
+                    "primary_test": primary_test})
+        norm_flags = [(None if sw_by_group[g].get("p") is None
+                       else bool(sw_by_group[g]["p"] >= args.alpha)) for g in group_order]
+        checks = [
+            {"check": "sample_size",
+             "passed": bool(group_order) and all(len(groups[g]) >= 2 for g in group_order),
+             "detail": {str(g): len(groups[g]) for g in group_order}},
+            {"check": "group_count", "passed": len(group_order) >= 3,
+             "detail": {"k": len(group_order)}},
+            {"check": "normality", "method": "Shapiro-Wilk (per group)",
+             "passed": (aggregate_check(norm_flags) if group_order else None),
+             "groups": {str(g): {"n": sw_by_group[g].get("n"), "W": sw_by_group[g].get("W"),
+                                 "p": sw_by_group[g].get("p"),
+                                 "passed": (None if sw_by_group[g].get("p") is None
+                                            else bool(sw_by_group[g]["p"] >= args.alpha))}
+                        for g in group_order},
+             "note": "p >= alpha is treated as not rejecting normality; n < 3 or constant "
+                     "values -> not testable (null, treated as unknown)"},
+            {"check": "variance_homogeneity", "method": bf.get("method"),
+             "passed": (None if bf.get("p") is None else bool(bf["p"] >= args.alpha)),
+             "F": bf.get("F"), "df1": bf.get("df1"), "df2": bf.get("df2"),
+             "p": bf.get("p"), "note": bf.get("note")},
+        ]
+        selection_rule = ("auto: Kruskal-Wallis when a per-group Shapiro-Wilk check rejects "
+                          "normality (p < alpha) in any group; otherwise Welch ANOVA. Default "
+                          "without --test auto is Welch ANOVA; diagnostics are never switched "
+                          "silently.")
+        assumptions_obj = build_assumptions(
+            case_id, design_label, args.alpha, checks, recommended, primary_test,
+            args.test == "auto" and primary_test != "welch_anova", selection_rule, dq,
+            limitations, notes=["test requested: %s" % args.test])
+        write_json(out_dir / paths["plan"], plan_obj)
+        write_json(out_dir / paths["assumptions"], assumptions_obj)
+        # ---------------------------------------------- unified comparison records
+        comparisons = []
+        for pw in pairwise:
+            eff = {"cohens_d": pw.get("cohens_d"), "hedges_g": pw.get("hedges_g"),
+                   "d_ci_lower": pw.get("d_ci_lower"), "d_ci_upper": pw.get("d_ci_upper")}
+            comp = build_comparison(
+                pw["id"], pw["comparison"], pw.get("estimate"), unit_label,
+                pw.get("ci_lower"), pw.get("ci_upper"), args.ci_level, "welch_t",
+                pw.get("t"), pw.get("df"), pw.get("p"), pw.get("adjusted_p"),
+                args.correction, len(pairwise), pw.get("n"), eff, args.alpha,
+                post_hoc=post_hoc)
+            comparisons.append(comp)
+            pw["conclusion"] = comp["conclusion"]
+            if comp["conclusion"]["conclusion_consistent"] is False:
+                warnings.append("significance verdict is inconsistent between adjusted p and "
+                                "CI for %s; reported as inconclusive" % pw["comparison"])
+        primary_p = (kw.get("p") if primary_test == "kruskal_wallis" else anova.get("p"))
+        reported_tests = [{"id": "omnibus", "test": primary_test, "p": primary_p}]
+        for pw in pairwise:
+            reported_tests.append({"id": pw["id"], "test": "welch_t", "p": pw["p"],
+                                   "p_adjusted": pw["adjusted_p"]})
+        recon = reconcile_tests(planned_tests, reported_tests)
         report = build_report(case_id, status, unit_label, unit_source, anova, descriptives,
                               pairwise, args.correction, warnings, limitations, group_order,
                               n_total, len(audit_rows), bf, kw, group_col, value_col,
-                              args.unit, meta.get("file"))
+                              args.unit, meta.get("file"), assumptions_obj=assumptions_obj,
+                              plan_obj=plan_obj, reconciliation=recon, post_hoc=post_hoc,
+                              requested_test=args.test, primary_test=primary_test)
         analysis_obj = {
             "case_id": case_id, "status": status,
-            "design": "one-way independent groups (Welch ANOVA)",
+            "design": design_label,
+            "test": args.test, "test_requested": args.test, "primary_test": primary_test,
+            "assumption_driven_switch": assumptions_obj["assumption_driven_switch"],
+            "post_hoc": bool(post_hoc),
             "unit": unit_label or None, "unit_source": unit_source,
             "unit_column": args.unit or None, "group_column": group_col,
             "value_column": value_col, "group_order": [str(g) for g in group_order],
@@ -252,9 +433,11 @@ def main(argv=None):
             "F": anova.get("F"), "df1": anova.get("df1"), "df2": anova.get("df2"),
             "p": anova.get("p"), "effect_size": anova.get("effect_size"),
             "descriptives": descriptives, "brown_forsythe": bf,
-            "kruskal_wallis": kw, "pairwise": pairwise, "correction": args.correction,
-            "alpha": args.alpha, "input": meta, "warnings": warnings,
-            "limitations": limitations,
+            "kruskal_wallis": kw, "pairwise": pairwise, "comparisons": comparisons,
+            "correction": args.correction, "alpha": args.alpha,
+            "test_reconciliation": recon, "omitted_tests": recon["omitted_tests"],
+            "unexpected_tests": recon["unexpected_tests"],
+            "input": meta, "warnings": warnings, "limitations": limitations,
         }
         write_json(out_dir / paths["analysis"], analysis_obj)
         write_group_svg(out_dir / paths["plots"], [str(g) for g in group_order],
@@ -263,20 +446,28 @@ def main(argv=None):
         write_text(out_dir / paths["report"], report)
         write_audit_files(out_dir, paths["audit"], audit_rows)
         write_json(out_dir / "plan.json", {
-            "case_id": case_id, "design": "one-way Welch ANOVA", "correction": args.correction,
-            "kruskal_sensitivity": bool(args.kruskal), "alpha": args.alpha,
-            "column_inference": inference,
+            "case_id": case_id, "design": "one-way Welch ANOVA", "test": primary_test,
+            "correction": args.correction, "kruskal_sensitivity": bool(args.kruskal),
+            "alpha": args.alpha, "column_inference": inference,
             "within_unit_policy": args.unit_conflict,
             "cleaning": "cross-group unit conflicts excluded; within-group distinct repeats "
-                        "aggregated to unit mean (or excluded with --unit-conflict exclude)"})
+                        "aggregated to unit mean (or excluded with --unit-conflict exclude)",
+            "post_hoc": bool(post_hoc)})
         copy_self(out_dir / paths["script"], __file__)
-        write_json(out_dir / "result.json", {
+        result = {
             "case_id": case_id, "status": status, "script_version": VERSION,
             "analysis": paths["analysis"], "report": paths["report"],
             "audit": paths["audit"], "plots": paths["plots"], "script": paths["script"],
+            "plan": paths["plan"], "assumptions": paths["assumptions"],
+            "omitted_tests": recon["omitted_tests"],
+            "unexpected_tests": recon["unexpected_tests"], "post_hoc": bool(post_hoc),
             "warnings": warnings, "limitations": limitations,
             "inputs": {"file": meta.get("file"), "sha256": meta.get("sha256")},
-        })
+        }
+        write_json(out_dir / "result.json", result)
+        if args.verify:
+            _, ok = apply_verify(out_dir, result, __file__, sys.argv[1:])
+            return 0 if ok else 2
         return 0
     except SkillFailure as exc:
         write_failed_result(out_dir, case_id, str(exc), paths, limitations, warnings)
