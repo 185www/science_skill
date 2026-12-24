@@ -199,10 +199,9 @@ def test_standard():
               [(rows[n - 1]['station_clean'], rows[n - 1]['indicator_clean'], Decimal(EXPECTED_KEEP[n][0]), EXPECTED_KEEP[n][1]) for n in sorted(EXPECTED_KEEP)],
               'standard: clean.csv equals the oracle keep rows')
         # result.json contract fields
-        for key in ('clean_data', 'audit', 'qc', 'quality_report', 'change_log', 'field_issues', 'code', 'rules', 'report'):
+        for key in ('clean_data', 'audit', 'qc', 'code', 'rules', 'report'):
             check(isinstance(result.get(key), str) and (out / result[key]).is_file(), 'standard: result field %r exists on disk' % key)
         check(result['case_id'] == 'std-001', 'standard: case_id echoed')
-        check(result.get('stage') == 'complete', 'standard: result.json stage is complete')
         check((out / 'clean.py').read_bytes() == SCRIPT.read_bytes(), 'standard: code copy is byte-identical to scripts/clean.py')
         check(result['status'] == quality['status'] == 'ok' and 'Status: **ok**' in (out / 'report.md').read_text(encoding='utf-8'),
               'standard: status agrees across result.json, quality.json and report.md')
@@ -224,144 +223,6 @@ def test_standard():
 
 def status_of(result, quality):
     return result.get('status') if result.get('status') == quality.get('status') else 'MISMATCH'
-
-
-def read_csv_with_header(path):
-    with open(path, encoding='utf-8', newline='') as fh:
-        reader = csv.DictReader(fh)
-        rows = list(reader)
-        return list(reader.fieldnames or []), rows
-
-
-def test_audit_trio_and_manual_review():
-    with tempfile.TemporaryDirectory() as tmp:
-        inp, out = standard_input(tmp, case={'case_id': 'audit-001'})
-        p = run_clean(['--input', inp, '--out', out], cwd=tmp)
-        check(p.returncode == 0, 'audit-trio: exit 0 (got %d, stderr=%r)' % (p.returncode, p.stderr[:200]))
-        audit = load(out / 'audit.json')
-        quality = load(out / 'quality.json')
-        result = load(out / 'result.json')
-        qr = load(out / 'quality_report.json')
-        rows = audit['rows']
-        cl_header, cl = read_csv_with_header(out / 'change_log.csv')
-        fi_header, fi = read_csv_with_header(out / 'field_issues.csv')
-        check(cl_header == ['row', 'column', 'old_value', 'new_value', 'rule_id', 'action'],
-              'audit-trio: change_log.csv header (%r)' % (cl_header,))
-        check(fi_header == ['field', 'issue', 'count', 'row_fraction', 'example_rows', 'rule_id'],
-              'audit-trio: field_issues.csv header (%r)' % (fi_header,))
-        # cell-level change log: station trim, value conversion, unit conversion, exclusion rows
-        check(any(e['row'] == '1' and e['column'] == 'station' and e['old_value'] == ' 0049 ' and e['new_value'] == '0049'
-                  and e['rule_id'] == 'normalize.station_trim' and e['action'] == 'keep' for e in cl),
-              'audit-trio: change_log records station trim row 1 with rule id')
-        row6_val = rows[5]['clean_value']
-        check(any(e['row'] == '6' and e['column'] == 'value' and e['old_value'] == '284,15' and e['new_value'] == row6_val
-                  and e['rule_id'] == 'convert.value' for e in cl),
-              'audit-trio: change_log records K->C value conversion for row 6')
-        check(any(e['row'] == '6' and e['column'] == 'unit' and e['old_value'] == 'K' and e['new_value'] == 'C'
-                  and e['rule_id'] == 'convert.unit' for e in cl),
-              'audit-trio: change_log records unit conversion K->C for row 6')
-        nonkeep = sorted(r['row'] for r in rows if r['action'] != 'keep')
-        excl = sorted(int(e['row']) for e in cl if e['rule_id'].startswith('exclude.'))
-        check(excl == nonkeep and len(excl) == 13,
-              'audit-trio: every non-keep row has an exclusion entry in change_log (%d vs %d)' % (len(excl), len(nonkeep)))
-        check(all(e['rule_id'] for e in cl), 'audit-trio: every change_log row carries a rule id')
-        check(all(e['action'] in ACTIONS for e in cl), 'audit-trio: change_log action vocabulary is the 7-action set')
-        # field-level issue counts
-        fi_map = {(r['field'], r['issue']): r for r in fi}
-        expected_issue = {('value', 'missing'): 2, ('value', 'censored'): 2, ('value', 'unparsable'): 1,
-                          ('value', 'manual_review'): 1, ('value', 'out_of_range'): 1, ('value', 'duplicate'): 4,
-                          ('value', 'conflict'): 2, ('station', 'trimmed'): 1, ('station', 'near_duplicate_variant'): 2,
-                          ('unit', 'converted'): 8, ('row', 'kept_in_clean'): 11, ('row', 'excluded_from_clean'): 13}
-        for key, exp in expected_issue.items():
-            got = int(fi_map.get(key, {}).get('count', -1))
-            check(got == exp, 'audit-trio: field_issues %s/%s count %d == %d' % (key[0], key[1], exp, got))
-        check(('value', 'dictionary_unmapped_code') in fi_map and int(fi_map[('value', 'dictionary_unmapped_code')]['count']) == 0,
-              'audit-trio: zero-count issues are listed (dictionary_unmapped_code)')
-        check(fi_map[('row', 'kept_in_clean')]['row_fraction'] == '0.4583',
-              'audit-trio: field_issues row_fraction is computed against total rows (%r)' % fi_map[('row', 'kept_in_clean')]['row_fraction'])
-        check(fi_map[('value', 'manual_review')]['example_rows'] == '19', 'audit-trio: manual_review example row is 19')
-        # single-source quality_report recomputed from the written clean.csv / audit rows
-        check(qr['counts'] == quality['counts'], 'audit-trio: quality_report counts equal quality.json counts')
-        check(qr['recomputed']['total_rows'] == 24 and qr['recomputed']['retained_keep_rows'] == 11
-              and qr['recomputed']['excluded_rows'] == 13,
-              'audit-trio: quality_report recomputes total/keep/excluded rows from outputs')
-        check(qr['recomputed']['per_metric_keep_rows'] == {'cond': 1, 'lead': 6, 'temp': 2, 'turbidity': 2},
-              'audit-trio: quality_report recomputes per-metric keep rows from clean.csv (%r)' % qr['recomputed'].get('per_metric_keep_rows'))
-        check(len(qr['assertions']) == 8 and all(a['passed'] for a in qr['assertions']) and all(qr['checks'].values()),
-              'audit-trio: quality_report has 8 explicit assertions, all passed')
-        check(sum(qr['rules_hit'].values()) == 24 and qr['rules_hit'].get('keep.first') == 11
-              and qr['rules_hit'].get('range.closed') == 1 and qr['rules_hit'].get('duplicate') == 4,
-              'audit-trio: rules_hit sums to total rows and keeps the per-rule hits (%r)' % qr['rules_hit'])
-        check(qr['change_log_rows'] == len(cl) and qr['recomputed']['change_log_rows'] == len(cl)
-              and qr['field_issue_rows'] == len(fi) and qr['recomputed']['manual_review_rows'] == 1,
-              'audit-trio: quality_report counts its change_log/field_issues/manual_review rows')
-        check(qr['manifest']['script_sha256'] == sha(SCRIPT) and qr['manifest']['data_sha256'] == sha(inp / 'registry.csv')
-              and qr['manifest']['dictionary_sha256'] == sha(inp / 'units.json') and qr['manifest']['version'] == '3.4.0',
-              'audit-trio: manifest records script/input SHA-256 and version')
-        check(qr['manifest']['deterministic'] is True and qr['manifest']['random_seed'] is None,
-              'audit-trio: manifest declares deterministic run with no random seed')
-        check(qr['files']['change_log'] == result['change_log'] and qr['files']['quality_report'] == result['quality_report']
-              and qr['files']['result'] == 'result.json',
-              'audit-trio: quality_report file map matches result.json role fields')
-        # manual review: row 19 ('???') listed, row 23 ('bad', explicit invalid token) not listed
-        mr = result.get('manual_review') or []
-        check(len(mr) == 1 and mr[0]['row'] == 19 and mr[0]['column'] == 'value' and mr[0]['raw_value'] == '???',
-              'manual-review: unexplained token ??? is listed (got %r)' % mr)
-        check(rows[18].get('needs_review') is True and not rows[22].get('needs_review'),
-              'manual-review: needs_review marks row 19 but not the explicit invalid token row 23')
-        check(audit.get('manual_review') == mr and qr.get('manual_review') == mr,
-              'manual-review: same list appears in audit.json and quality_report.json')
-        check(any(m['reason'].count('original value preserved') for m in mr),
-              'manual-review: entry states the original value is preserved and the row excluded')
-        check(not any(c['station'] == '0065' for c in read_csv_with_header(out / 'clean.csv')[1]),
-              'manual-review: row 19 stays out of clean.csv')
-        # unknown unit / metric / token are all routed to manual_review
-        inp2 = Path(tmp) / 'mrinput'
-        out2 = Path(tmp) / 'mroutput'
-        inp2.mkdir()
-        write(inp2 / 'units.json', json.dumps({'metrics': {'lead': {'canonical': 'mg/L', 'scale': {'mg/L': 1}, 'inclusive': [0, 50]}}}))
-        write(inp2 / 'case.json', json.dumps({'case_id': 'mr-002'}))
-        write(inp2 / 'registry.csv', 'station,indicator,value,unit\nS1,lead,5,mg/L\nS2,lead,5,Bq\nS3,zinc,5,mg/L\nS4,lead,trace,mg/L\n')
-        p2 = run_clean(['--input', inp2, '--out', out2], cwd=tmp)
-        r2 = load(out2 / 'result.json')
-        a2 = load(out2 / 'audit.json')
-        mr2 = r2.get('manual_review') or []
-        check(p2.returncode == 0 and [(x['row'], x['column'], x['raw_value']) for x in mr2] ==
-              [(2, 'unit', 'Bq'), (3, 'indicator', 'zinc'), (4, 'value', 'trace')],
-              'manual-review: unknown unit, unknown metric and unexplained token each listed (got %r)' % [(x['row'], x['column']) for x in mr2])
-        check([r['action'] for r in a2['rows']] == ['keep', 'invalid', 'invalid', 'invalid']
-              and [r['rule_id'] for r in a2['rows']] == ['keep.first', 'invalid.unit', 'invalid.metric', 'invalid.value'],
-              'manual-review: unknown unit/metric/token stay action invalid with rule ids')
-        check(a2['rows'][1]['raw']['unit'] == 'Bq' and a2['rows'][2]['raw']['indicator'] == 'zinc'
-              and a2['rows'][3]['raw']['value'] == 'trace',
-              'manual-review: original raw cells are preserved verbatim')
-        check(len(read_csv_with_header(out2 / 'clean.csv')[1]) == 1,
-              'manual-review: only the valid row enters clean.csv')
-        _, fi2 = read_csv_with_header(out2 / 'field_issues.csv')
-        fi2_map = {(r['field'], r['issue']): int(r['count']) for r in fi2}
-        check(fi2_map.get(('unit', 'unknown_unit')) == 1 and fi2_map.get(('indicator', 'unknown_metric')) == 1
-              and fi2_map.get(('value', 'unparsable')) == 1 and fi2_map.get(('value', 'manual_review')) == 3,
-              'manual-review: field_issues counts unknown unit/metric/unparsable/manual_review (%r)' % fi2_map)
-        # unmapped dictionary code label
-        inp3 = Path(tmp) / 'unmapped'
-        out3 = Path(tmp) / 'unmappedout'
-        inp3.mkdir()
-        write(inp3 / 'units.json', json.dumps({'codes': {'MYSTERY': 'some unmapped wording'},
-                                               'metrics': {'lead': {'canonical': 'mg/L', 'scale': {'mg/L': 1}}}}))
-        write(inp3 / 'case.json', json.dumps({'case_id': 'unmapped-1'}))
-        write(inp3 / 'registry.csv', 'station,indicator,value,unit\nS1,lead,MYSTERY,mg/L\n')
-        p3 = run_clean(['--input', inp3, '--out', out3], cwd=tmp)
-        r3 = load(out3 / 'result.json')
-        a3 = load(out3 / 'audit.json')
-        mr3 = r3.get('manual_review') or []
-        check(p3.returncode == 0 and r3['status'] == 'partial' and a3['rows'][0]['action'] == 'invalid',
-              'manual-review: unmapped dictionary code keeps partial status and invalid action')
-        check(len(mr3) == 1 and mr3[0]['rule_id'] == 'code.dictionary.unmapped' and mr3[0]['raw_value'] == 'MYSTERY',
-              'manual-review: unmapped dictionary code listed with rule code.dictionary.unmapped')
-        check(r3.get('unmapped_codes') and a3['rows'][0].get('unmapped_code') is True,
-              'manual-review: unmapped code is flagged both at dictionary level and on the row')
-        check((out3 / 'clean.csv').is_file() and read_csv_with_header(out3 / 'clean.csv')[1] == [],
-              'manual-review: unmapped-code row is excluded from clean.csv (header only)')
 
 
 def digest_dir(out):
@@ -477,8 +338,7 @@ def test_determinism(first_digests):
         d1, d2, d3 = digest_dir(out1), digest_dir(out2), digest_dir(out3)
         check(d1 == d2 == d3, 'determinism: all deliverable files byte-identical across separate output dirs')
         check(d1 == first_digests, 'determinism: identical to the first standard-scenario run')
-        check(set(d1) == {'clean.csv', 'audit.json', 'quality.json', 'quality_report.json', 'change_log.csv',
-                          'field_issues.csv', 'rules.json', 'report.md', 'result.json', 'clean.py'},
+        check(set(d1) == {'clean.csv', 'audit.json', 'quality.json', 'rules.json', 'report.md', 'result.json', 'clean.py'},
               'determinism: exact deliverable file set (%r)' % sorted(d1))
         # rerun into the SAME directory must also converge byte-for-byte
         p4 = run_clean(['--input', inp, '--out', out1], cwd=tmp)
@@ -682,171 +542,6 @@ def test_multi_file_and_success_status():
               'multi: task.md success_status: complete propagated to result/quality/report')
 
 
-def test_verify_replay():
-    with tempfile.TemporaryDirectory() as tmp:
-        inp, out = standard_input(tmp, case={'case_id': 'verify-1'})
-        p0 = run_clean(['--input', inp, '--out', out], cwd=tmp)
-        check(p0.returncode == 0, 'verify: baseline run exits 0')
-        before = digest_dir(out)
-        p1 = run_clean(['--input', inp, '--out', out, '--verify'], cwd=tmp)
-        check(p1.returncode == 0 and 'VERIFY OK' in p1.stdout,
-              'verify: clean replay exits 0 and prints VERIFY OK (got %d, out=%r, err=%r)' % (p1.returncode, p1.stdout[:120], p1.stderr[:200]))
-        check(digest_dir(out) == before, 'verify: a successful verify leaves --out byte-identical')
-        check(not p1.stderr.strip(), 'verify: no stderr noise on success (stderr=%r)' % p1.stderr[:160])
-        # tamper with the primary cleaned table -> replay mismatch must rewrite status failed
-        clean_text = (out / 'clean.csv').read_text(encoding='utf-8')
-        tampered = clean_text.replace('4.000000000', '5.000000000', 1)
-        check(tampered != clean_text, 'verify: test setup changed one value in clean.csv')
-        write(out / 'clean.csv', tampered)
-        p2 = run_clean(['--input', inp, '--out', out, '--verify'], cwd=tmp)
-        check(p2.returncode == 2, 'verify: tampered clean.csv makes verify exit 2 (got %d)' % p2.returncode)
-        check('sha256 differs: clean.csv' in p2.stderr and 'ERROR:' in p2.stderr,
-              'verify: stderr names the mismatching file (stderr=%r)' % p2.stderr[:250])
-        r2 = load(out / 'result.json')
-        check(r2['status'] == 'failed' and r2.get('stage') == 'verify',
-              'verify: result.json is rewritten to status failed / stage verify (got %r/%r)' % (r2.get('status'), r2.get('stage')))
-        check(isinstance(r2.get('verify'), dict) and r2['verify'].get('passed') is False
-              and any('clean.csv' in m for m in r2['verify'].get('mismatches', [])),
-              'verify: verify.mismatches names clean.csv')
-        check(bool(r2.get('verify_error')) and any('clean.csv' in m for m in r2['verify_error']),
-              'verify: verify_error carries the mismatch list')
-        check(len(r2.get('verify', {}).get('checked_files', [])) >= 9,
-              'verify: checked_files lists the replayed deliverables')
-        # verifying a directory that never produced anything exits 1 (nothing produced)
-        out_empty = Path(tmp) / 'emptyout'
-        out_empty.mkdir()
-        p3 = run_clean(['--input', inp, '--out', out_empty, '--verify'], cwd=tmp)
-        check(p3.returncode == 1, 'verify: empty --out exits 1 (nothing produced, got %d)' % p3.returncode)
-        r3 = load(out_empty / 'result.json')
-        check(r3['status'] == 'failed' and r3.get('stage') == 'verify' and 'no prior result.json' in r3.get('error', ''),
-              'verify: empty --out still gets a structured failed result.json')
-        # absolute contract path under --out is normalized for replay and still verifies
-        inp4, out4 = standard_input(Path(tmp) / 'abs_case')
-        out4_abs = out4.resolve()
-        write(inp4 / 'case.json', json.dumps({'case_id': 'verify-abs',
-                                              'output_contract': {'clean_data': str(out4_abs / 'nested' / 'clean.csv'),
-                                                                  'audit': 'audit.json'}}))
-        p4 = run_clean(['--input', inp4, '--out', out4], cwd=tmp)
-        check(p4.returncode == 0 and load(out4 / 'result.json')['clean_data'] == 'nested/clean.csv',
-              'verify: absolute contract path normalized on the first run')
-        p5 = run_clean(['--input', inp4, '--out', out4, '--verify'], cwd=tmp)
-        check(p5.returncode == 0 and 'VERIFY OK' in p5.stdout,
-              'verify: absolute-contract output replays cleanly (got %d, err=%r)' % (p5.returncode, p5.stderr[:200]))
-
-
-def test_required_contract_keys_and_aliases():
-    with tempfile.TemporaryDirectory() as tmp:
-        inp, out = standard_input(tmp)
-        write(inp / 'case.json', json.dumps({'case_id': 'req-1', 'output_contract': {
-            'clean_data': 'clean.csv', 'obscure_output': 'blobs/x.bin', 'required_keys': ['obscure_output']}}))
-        p = run_clean(['--input', inp, '--out', out], cwd=tmp)
-        r = load(out / 'result.json')
-        check(p.returncode == 2, 'required: unmapped required key exits 2 (got %d)' % p.returncode)
-        check(r['status'] == 'failed' and 'required' in r.get('error', '') and 'obscure_output' in r.get('error', ''),
-              'required: failed result names the unmapped required key (%r)' % r.get('error', '')[:200])
-        check(r.get('clean_data') is None and not (out / 'clean.csv').exists(),
-              'required: required failure does not claim files that were not written')
-        # per-entry required flag on a resolvable documented role alias
-        inp2 = Path(tmp) / 'in2'
-        out2 = Path(tmp) / 'out2'
-        out_plain = Path(tmp) / 'out_plain'
-        inp2.mkdir()
-        write(inp2 / 'units.json', json.dumps(STANDARD_UNITS, ensure_ascii=False))
-        write(inp2 / 'case.json', json.dumps({'case_id': 'req-2', 'output_contract': {
-            'change_log': {'path': 'logs/change_log.csv', 'required': True},
-            'quality_report': {'path': 'qa/quality_report.json', 'required': True}}}))
-        write(inp2 / 'registry.csv', 'station,indicator,value,unit\nS1,lead,5,mg/L\n')
-        p2 = run_clean(['--input', inp2, '--out', out2], cwd=tmp)
-        r2 = load(out2 / 'result.json')
-        check(p2.returncode == 0 and r2['status'] == 'ok',
-              'required: resolvable required alias keys succeed (got %d, err=%r)' % (p2.returncode, p2.stderr[:200]))
-        check(r2.get('change_log') == 'logs/change_log.csv' and r2.get('quality_report') == 'qa/quality_report.json'
-              and (out2 / 'logs/change_log.csv').is_file() and (out2 / 'qa/quality_report.json').is_file(),
-              'required: alias contract paths are materialized and reported in result.json')
-        inp_plain = Path(tmp) / 'in_plain'
-        inp_plain.mkdir()
-        write(inp_plain / 'units.json', json.dumps(STANDARD_UNITS, ensure_ascii=False))
-        write(inp_plain / 'case.json', json.dumps({'case_id': 'req-2'}))
-        write(inp_plain / 'registry.csv', 'station,indicator,value,unit\nS1,lead,5,mg/L\n')
-        p_plain = run_clean(['--input', inp_plain, '--out', out_plain], cwd=tmp)
-        q2 = load(out2 / 'qa/quality_report.json')
-        q_plain = load(out_plain / 'quality_report.json')
-        q2_files = q2.pop('files')
-        q_plain_files = q_plain.pop('files')
-        check(p_plain.returncode == 0 and sha(out2 / 'logs/change_log.csv') == sha(out_plain / 'change_log.csv')
-              and q2 == q_plain and q2_files.get('change_log') == 'logs/change_log.csv'
-              and q2_files.get('quality_report') == 'qa/quality_report.json'
-              and q_plain_files.get('change_log') == 'change_log.csv',
-              'required: alias change_log byte-identical; quality_report identical except its own file map')
-        # required_keys pointing at documented defaults
-        inp3 = Path(tmp) / 'in3'
-        out3 = Path(tmp) / 'out3'
-        inp3.mkdir()
-        write(inp3 / 'units.json', json.dumps(STANDARD_UNITS, ensure_ascii=False))
-        write(inp3 / 'case.json', json.dumps({'case_id': 'req-3', 'required_keys': ['clean_data', 'audit'],
-                                              'required_output_keys': ['clean_data', 'audit', 'quality_report']}))
-        write(inp3 / 'registry.csv', 'station,indicator,value,unit\nS1,lead,5,mg/L\n')
-        p3 = run_clean(['--input', inp3, '--out', out3], cwd=tmp)
-        r3 = load(out3 / 'result.json')
-        check(p3.returncode == 0 and r3['status'] == 'ok' and r3['clean_data'] == 'clean.csv'
-              and r3['audit'] == 'audit.json' and r3['quality_report'] == 'quality_report.json',
-              'required: required_output_keys on documented defaults succeeds')
-        # a required key with a literal (non-path) value cannot be materialized
-        inp4 = Path(tmp) / 'in4'
-        out4 = Path(tmp) / 'out4'
-        inp4.mkdir()
-        write(inp4 / 'units.json', json.dumps(STANDARD_UNITS, ensure_ascii=False))
-        write(inp4 / 'case.json', json.dumps({'case_id': 'req-4', 'output_contract': {'notes': 'hello', 'required': ['notes']}}))
-        write(inp4 / 'registry.csv', 'station,indicator,value,unit\nS1,lead,5,mg/L\n')
-        p4 = run_clean(['--input', inp4, '--out', out4], cwd=tmp)
-        r4 = load(out4 / 'result.json')
-        check(p4.returncode == 2 and r4['status'] == 'failed' and 'notes' in r4.get('error', ''),
-              'required: required literal key exits 2 and names the key')
-        # url required key also fails honestly
-        inp5 = Path(tmp) / 'in5'
-        out5 = Path(tmp) / 'out5'
-        inp5.mkdir()
-        write(inp5 / 'units.json', json.dumps(STANDARD_UNITS, ensure_ascii=False))
-        write(inp5 / 'case.json', json.dumps({'case_id': 'req-5', 'output_contract': {
-            'source_url': {'type': 'url', 'value': 'https://example.com/x.csv'}, 'required_keys': ['source_url']}}))
-        write(inp5 / 'registry.csv', 'station,indicator,value,unit\nS1,lead,5,mg/L\n')
-        p5 = run_clean(['--input', inp5, '--out', out5], cwd=tmp)
-        r5 = load(out5 / 'result.json')
-        check(p5.returncode == 2 and r5['status'] == 'failed' and 'source_url' in r5.get('error', ''),
-              'required: a required URL key exits 2 instead of silently staying null')
-
-
-def test_failure_paths_extended():
-    with tempfile.TemporaryDirectory() as tmp:
-        inp, out = standard_input(tmp, case={'case_id': 'blocked-1', 'output_contract': {'clean_data': 'blocked'}})
-        out.mkdir(parents=True, exist_ok=True)
-        (out / 'blocked').mkdir()
-        p = run_clean(['--input', inp, '--out', out], cwd=tmp)
-        check(p.returncode == 2 and 'Traceback' not in p.stderr and 'ERROR:' in p.stderr,
-              'failure-ext: blocked output path exits 2 with structured diagnostic, no traceback')
-        r = load(out / 'result.json')
-        check(r['status'] == 'failed' and r.get('stage') == 'failed',
-              'failure-ext: early partial skeleton is replaced by failed/failed (got %r/%r)' % (r.get('status'), r.get('stage')))
-        check(r.get('clean_data') is None, 'failure-ext: blocked clean_data field is null (not written)')
-        raw_result = (out / 'result.json').read_text(encoding='utf-8')
-        check(str(tmp) not in raw_result and str(tmp) not in p.stderr,
-              'failure-ext: unexpected OSError message is sanitized (no local absolute --out path)')
-        # a hard failure after the skeleton still leaves exactly one readable result.json
-        inp2 = Path(tmp) / 'bad'
-        out2 = Path(tmp) / 'badout'
-        inp2.mkdir()
-        write(inp2 / 'units.json', '{broken json')
-        write(inp2 / 'case.json', json.dumps({'case_id': 'skeleton-1'}))
-        write(inp2 / 'registry.csv', 'station,indicator,value,unit\nS1,lead,5,mg/L\n')
-        p2 = run_clean(['--input', inp2, '--out', out2], cwd=tmp)
-        r2 = load(out2 / 'result.json')
-        check(p2.returncode == 2 and r2['status'] == 'failed' and r2.get('stage') == 'failed'
-              and 'invalid JSON' in r2.get('error', ''),
-              'failure-ext: hard failure overwrites the partial skeleton with failed/failed + diagnosis')
-        check(not (out2 / 'clean.csv').exists() and r2.get('clean_data') is None,
-              'failure-ext: no partial output is claimed after an early hard failure')
-
-
 def main():
     before = snapshot_tree(SKILL_DIR)
     check(not any('__pycache__' in k or k.endswith('.pyc') for k in before), 'skill: no __pycache__/.pyc present before tests')
@@ -859,10 +554,6 @@ def main():
     test_precision_and_dictionary_tolerance()
     test_failures_and_sqlite()
     test_multi_file_and_success_status()
-    test_audit_trio_and_manual_review()
-    test_verify_replay()
-    test_required_contract_keys_and_aliases()
-    test_failure_paths_extended()
     after = snapshot_tree(SKILL_DIR)
     check(before == after, 'skill: directory content and hashes unchanged by every run (zero writes)')
     check(not any('__pycache__' in k or k.endswith('.pyc') for k in after), 'skill: no __pycache__/.pyc created')

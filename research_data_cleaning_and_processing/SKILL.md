@@ -1,6 +1,6 @@
 ---
 name: scientific-data-cleaning
-description: Clean dirty scientific tables (CSV/TSV/TXT or read-only SQLite) with a dictionary and workorder: exact Decimal unit conversion incl. offsets, range checks, censored vs missing codes, duplicate/conflict rules, change_log/field_issues/quality_report audit, manual_review for unexplained cells, reproducible code. Writes result.json per output_contract; --verify replays by SHA-256. Use when the case supplies a dirty table and dictionary.
+description: Clean dirty scientific tables (CSV/TSV/TXT or read-only SQLite) using a data dictionary and workorder - exact Decimal unit conversion incl. offsets (K to degC), range checks, censored vs missing codes, duplicate/conflict detection, row audit, quality counts, reproducible code. Writes result.json per output_contract. Use when the case supplies a dirty table and dictionary.
 ---
 
 # Scientific data cleaning (dictionary-driven)
@@ -15,7 +15,6 @@ standard library only, no network, no input modification, byte-reproducible outp
 
 ```
 python -B /skills/weekly-skill/scripts/clean.py --input /input --out /app/output
-# optional replay check: add --verify (re-runs into a temp dir and compares SHA-256)
 ```
 
 - `/input` normally holds `case.json`, the workorder `task.md`, the table(s) and the dictionary
@@ -56,11 +55,8 @@ Run: `python -B /skills/weekly-skill/scripts/clean.py --input /input --out /app/
 illustrative `result.json` fragment:
 
 ```json
-{"case_id": "demo", "status": "ok", "stage": "complete", "warnings": [],
- "clean_data": "clean.csv", "audit": "audit.json", "qc": "quality.json",
- "quality_report": "quality_report.json", "change_log": "change_log.csv", "field_issues": "field_issues.csv",
- "code": "clean.py", "rules": "rules.json", "report": "report.md",
- "manual_review": [], "limitations": ["No imputation: only rows with action keep enter clean.csv; ..."]}
+{"case_id": "demo", "status": "ok", "warnings": [], "clean_data": "clean.csv", "audit": "audit.json", "qc": "quality.json", "code": "clean.py", "rules": "rules.json", "report": "report.md",
+ "limitations": ["No imputation: only rows with action keep enter clean.csv; ..."]}
 ```
 
 Illustrative `clean.csv` (row 2 dropped: `0,004 s` equals kept `4 ms`; row 3 `not detected`
@@ -72,10 +68,7 @@ station,indicator,value,unit
 ```
 
 Row 2 is `duplicate`, row 3 is `censored` in `audit.json`; `quality.json` `counts` reports
-`keep=1, duplicate=1, censored=1` and zeros for the other actions. `change_log.csv` has a
-cell entry per changed cell plus an `exclude.<action>` row for every non-keep row;
-`field_issues.csv` carries per-field counts; `quality_report.json` recomputes counts from the
-written `clean.csv`/audit rows and lists explicit assertions (all true).
+`keep=1, duplicate=1, censored=1` and zeros for the other actions.
 
 ## Workorder translation (defaults already match)
 
@@ -92,49 +85,19 @@ written `clean.csv`/audit rows and lists explicit assertions (all true).
 | duplicates / conflicts | equal canonical values: first `keep`, later `duplicate`; >1 distinct: all valid rows `conflict`; never impute |
 | convert, closed range | `raw * factor + offset` (exact Decimal, values beyond 28 digits preserved); outside `inclusive` → `range` (boundary values kept) |
 | `clean.csv` | UTF-8, comma, decimal point, keep rows only, ≥10 significant digits (zero as `0.000000000`), columns `station,indicator,value,unit` (+ verbatim extras with `--keep-extra-cols`) |
-| `audit.json` | root `rows`: 1-based global `row` (input order across merged sources), verbatim four-field `raw`, `action`, `reason`, `rule_id`, cleaned fields, `source_file` and `source_table`, `needs_review`; `duplicates`/`conflicts` carry `station_key` and `station_variants`; `near_duplicate_keys` lists merged spellings; `manual_review` lists unexplained cells |
-| `quality.json` | root `counts` for all seven actions (zeros included); same `status` as `result.json`; `checks`; change_log/field_issues/manual_review counts |
-| `change_log.csv` | cell-level evidence: `row,column,old_value,new_value,rule_id,action`; one entry per changed cell (station trim, indicator canonicalisation, value/unit conversion) plus an `exclude.<action>` row for every row excluded from `clean.csv` |
-| `field_issues.csv` | field-level issue counts: `field,issue,count,row_fraction,example_rows,rule_id` (all issue types listed, zero counts included) |
-| `quality_report.json` | single-source report: rule hit counts (`rules_hit`), retained/excluded/per-metric keep counts recomputed from the written `clean.csv` and final audit rows, 8 explicit `assertions` (all must pass), `manifest` with input/dictionary/script SHA-256, version and options, `manual_review`, file map |
-| `rules.json` | codes, scales with factor/offset formulas, ranges, precedence, `key_normalization`, `column_mapping` with binding mode, `column_shape_scores` for heuristic probes, per-source sha256 (and `sqlite_read_only_verified` for SQLite, single or multi-table), `input_format`, `audit_trail`, `exit_codes`, `verify_policy` |
-| `report.md` / code copy | summary, keep table, non-keep action/reason detail, near-duplicate spellings, audit-trail pointers, manual-review rows; script copied byte-for-byte to the contract `code` path |
+| `audit.json` | root `rows`: 1-based global `row` (input order across merged sources), verbatim four-field `raw`, `action`, `reason`, cleaned fields, `source_file` and `source_table`; `duplicates`/`conflicts` carry `station_key` and `station_variants`; `near_duplicate_keys` lists merged spellings |
+| `quality.json` | root `counts` for all seven actions (zeros included); same `status` as `result.json`; `checks` |
+| `rules.json` | codes, scales with factor/offset formulas, ranges, precedence, `key_normalization`, `column_mapping` with binding mode, `column_shape_scores` for heuristic probes, per-source sha256 (and `sqlite_read_only_verified` for SQLite, single or multi-table), `input_format` |
+| `report.md` / code copy | summary, keep table, non-keep action/reason detail, near-duplicate spellings (first 50 rows); script copied byte-for-byte to the contract `code` path |
 
 Action vocabulary is exactly `keep, duplicate, conflict, missing, censored, invalid, range`.
-
-## Audit trail, manual review and replay (v3.4.0)
-
-- **Every change has a cell witness**: `change_log.csv` records row, column, old value, new value
-  and rule id; `field_issues.csv` aggregates per field; `quality_report.json` recomputes its
-  counts from the written `clean.csv` and audit rows (not from copied numbers) and fails the
-  run's self-check if any of its 8 assertions is false.
-- **No silent edits**: a value token, indicator or unit that the dictionary cannot adjudicate
-  stays `action=invalid` with the original value verbatim in `audit.json` `raw`, is excluded
-  from `clean.csv`, and is listed in `manual_review` (in `result.json`, `audit.json` and
-  `quality_report.json`). Explicit invalid tokens such as `bad`/`error` are not manual-review rows.
-  Unmapped dictionary code labels are flagged both in `unmapped_codes` and on the row, and
-  downgrade the status to `partial`.
-- **`--verify` replay**: re-runs the same cleaning from the same inputs into a temporary
-  directory and compares the SHA-256 of every deliverable file plus every `result.json` key.
-  Match → prints `VERIFY OK`, leaves `--out` untouched, exit 0. Mismatch → rewrites
-  `result.json` with `status=failed`, `stage=verify`, `verify.mismatches` and `verify_error`,
-  exit 2. An `--out` with no prior `result.json` writes a structured `failed`/`verify` result
-  and exits 1 (nothing produced).
-- **Exit codes**: `0` cleaned table produced (`status` = success value or `partial`, limits in
-  `limitations`); `1` nothing was produced to verify; `2` invalid input/structure, unmapped
-  required contract key, contract path collision, undecodable binary or `--verify` mismatch.
-  A structured `result.json` is always written first.
-- **Fail-open skeleton**: once `case_id` is parsed, an early `result.json` with `status: partial`,
-  `stage: starting` and null contract paths is written; a completed run replaces it, and a hard
-  failure replaces it with `status: failed` (never claiming stale files from an earlier run).
 
 ## Output contract and status
 
 - Value forms: plain relative path string, `{"type": "path", "value": ...}`, `{"path": ...}`, or
   the same with type aliases `file`/`artifact`/`output`/`csv`/`json`/`md`/`code`/...
-- Role aliases: cleaned table `clean_data/cleaned/cleaned_table/clean_csv/data/output_table`; row audit `audit/row_audit/row_evidence/provenance/changes`; quality `qc/quality/quality_json/qc_json/summary/counts`; quality report `quality_report/quality_report_json/quality_summary`; change log `change_log/changelog/changes_log/cell_changes`; field issues `field_issues/field_issue/field_issues_csv/issue_list`; code `code/script/clean_script/pipeline`; rules `rules/rules_json/config`; report `report/report_md/markdown_report`; `result`/`result_json` refers to `result.json`.
+- Role aliases: cleaned table `clean_data/cleaned/cleaned_table/clean_csv/data/output_table`; row audit `audit/row_audit/row_evidence/provenance/changes`; quality `qc/quality/quality_report/summary/counts`; code `code/script/clean_script/pipeline`; rules `rules/rules_json/config`; report `report/report_md/markdown_report`; `result`/`result_json` refers to `result.json`.
 - Undocumented contract keys: when the value looks like a path and the key name/extension implies a role (`cleaned_table_csv`, `data_quality_report`, `repro_code`, ...), the role's file is copied to that path and the field points at it. Non-path scalar/list/object values (`notes`, `schema_version`, ...) are preserved verbatim in `result.json`. Unresolvable keys, URL values and unsafe paths stay `null`, add `warnings`/`limitations` and downgrade the status to `partial`.
-- Required keys: `required_keys` / `required_output_keys` / `required_contract_keys` / `required_outputs` / `output_contract.required` (or per-entry `"required": true`) must each resolve to a file actually written; any unmapped or literal/URL required key aborts with exit 2 and a `failed` result naming the key. Optional unknown keys stay `null` + `partial` instead.
 - Paths: `./` stripped, `\` → `/`; an absolute path under `--out` is normalized to relative; paths escaping `--out`, containing `..` or invalid characters, or colliding with another output fail or stay `null` with a warning.
 - URL values (`{"type": "url", ...}` or `https://...`) are data: never fetched, never treated as path leaks; field `null`, warning, `partial`, exit 0.
 - `result.json` fills every contract key (contract key names first) plus the role defaults, all pointing at files actually written.
@@ -186,8 +149,7 @@ a different order (realigned to the first input). Each source's sha256 is record
 - Text decode: UTF-16 (BOM) → UTF-8/BOM → GB18030 vs Windows-1252/Latin-1 (scored by dictionary label/unit hits, then byte-context heuristic). A NUL byte or >5% non-text control bytes makes the file undecodable (exit 2, no silent Latin-1 downgrade).
 - Status values: success (default `ok`), `partial` (all rows invalid, unmapped dictionary labels, or unmaterialised path contract keys incl. URL values — still exit 0 with full audit evidence), `failed` (hard failures: missing/undecodable table, missing dictionary, empty file or directory, unmappable or ambiguous columns, colliding contract paths). A dictionary JSON candidate that fails to parse keeps its original `invalid JSON` diagnostic.
 - On hard failure the script first writes a structured `result.json` (`case_id` from `case.json` when readable, `status: "failed"`, specific `error`, limitations, computed input fingerprints, contract fields non-null only for files written by this run), then prints `ERROR: ...` to stderr and exits 2. Unexpected OS/value/SQLite/Unicode errors go through the same structured path (no bare traceback). Stale files from an earlier run in the same `--out` are never claimed.
-- A post-write self-check failure after a completed (possibly `partial`) run never overwrites the honest `result.json`: the error is appended as `verify_error`, the status is kept and the exit code is 2. (This is distinct from the explicit `--verify` replay mode, which rewrites `result.json` to `status=failed`/`stage=verify` on a mismatch.)
-- Once `case_id` is known an early `partial` skeleton `result.json` is written; it is always replaced by the final result or the structured `failed` result.
+- A verify failure after a completed (possibly `partial`) run never overwrites the honest `result.json`: the error is appended as `verify_error`, the status is kept and the exit code is 2.
 - No imputation, no population inference, no modelling. Outputs contain no timestamps and no absolute machine paths (the self-check strips URL schemes before path-leak scanning), so identical reruns are byte-identical for every deliverable file.
 
 ## Self-check
