@@ -2,11 +2,9 @@
 # -*- coding: utf-8 -*-
 """Range-scoped, label-backed PPTX editing toolkit + runner.
 
-Subcommands: inspect | layouts | edit | render | check | validate | run
-  run --case <dir> --out <dir> [--ops ops.json] [--verify] (full pipeline;
-  result.json; edit mode can auto-build a scoped plan from the quoted
-  workorder request; --verify replays from the same input and compares)
-  validate <pptx> (OOXML structure: parse, rIds, shape ids, sldIdLst order)
+Subcommands: inspect | layouts | edit | render | check | run
+  run --case <dir> --out <dir> [--ops ops.json] (full pipeline; result.json;
+  edit mode can auto-build a scoped plan from the quoted workorder request)
 
 In edit mode never rebuild the deck. A change is applied only when it is pinned
 to exactly one object by positive evidence (slide number, original slide title,
@@ -101,113 +99,6 @@ def content_sha(pkg):
     for name in sorted(pkg.parts):
         h.update(name.encode('utf-8') + b'\x00' + sha(pkg.parts[name]).encode('ascii'))
     return h.hexdigest()
-def _rid_attrs(el):
-    """Yield (element, attribute, value) for every relationship-id attribute."""
-    prefix = '{' + R + '}'
-    for node in el.iter():
-        for key, val in node.attrib.items():
-            if key.startswith(prefix) and val:
-                yield node, key, val
-def structure_check(pkg):
-    """OOXML package structure checks that PowerPoint would repair/refuse.
-
-    Covers: every XML/rels part parses, every r:id/r:embed reference resolves
-    in its part's .rels, shape ids (cNvPr/@id) are unique per slide/notes
-    part, every slide has a slideLayout relationship, and presentation.xml
-    sldIdLst is non-empty, has unique ids, resolves every entry, lists each
-    slide part exactly once and reports its order. A non-sequential file
-    order is legal (slide reordering) and reported as a warning only.
-    """
-    issues, warnings = [], []
-    parse_errors = []
-    for name in sorted(pkg.parts):
-        if name.endswith(('.xml', '.rels')):
-            try:
-                pkg.xml(name)
-            except Exception as exc:
-                parse_errors.append({'part': name, 'error': type(exc).__name__})
-    if parse_errors:
-        issues.append('malformed XML parts: %d' % len(parse_errors))
-    sld_info = {'order': [], 'ids': [], 'duplicate_ids': [], 'duplicate_slide_refs': [],
-                'missing_rels': [], 'orphan_slides': [], 'non_sequential_order': False}
-    try:
-        pres = pkg.xml('ppt/presentation.xml')
-        prels = pkg.rels('ppt/presentation.xml')
-        seen_parts, seen_ids = set(), set()
-        for sid in pres.findall('p:sldIdLst/p:sldId', NS):
-            try:
-                sid_val = int(sid.get('id'))
-            except (TypeError, ValueError):
-                sid_val = None
-            rid = sid.get('{%s}id' % R)
-            if sid_val is not None:
-                sld_info['ids'].append(sid_val)
-                if sid_val in seen_ids:
-                    sld_info['duplicate_ids'].append(sid_val)
-                seen_ids.add(sid_val)
-            if rid not in prels:
-                sld_info['missing_rels'].append(rid)
-                continue
-            _, tgt = prels[rid]
-            part = pkg.resolve('ppt/presentation.xml', tgt)
-            if part not in pkg.parts:
-                sld_info['missing_rels'].append('%s -> %s' % (rid, part))
-                continue
-            if part in seen_parts:
-                sld_info['duplicate_slide_refs'].append(part)
-            seen_parts.add(part)
-            sld_info['order'].append(part)
-        for name in sorted(pkg.parts):
-            if re.fullmatch(r'ppt/slides/slide\d+\.xml', name) and name not in seen_parts:
-                sld_info['orphan_slides'].append(name)
-        nums = []
-        for part in sld_info['order']:
-            m = re.search(r'slide(\d+)\.xml$', part)
-            if m:
-                nums.append(int(m.group(1)))
-        if nums and nums != sorted(nums):
-            sld_info['non_sequential_order'] = True
-            warnings.append('slide files listed out of numeric order in sldIdLst (legal reorder)')
-        if not sld_info['order']:
-            issues.append('sldIdLst is empty or unresolved')
-        for key, label in (('duplicate_ids', 'duplicate sldId ids'),
-                           ('duplicate_slide_refs', 'slide part listed twice in sldIdLst'),
-                           ('missing_rels', 'sldIdLst entries with missing relationships')):
-            if sld_info[key]:
-                issues.append('%s: %d' % (label, len(sld_info[key])))
-        if sld_info['orphan_slides']:
-            issues.append('slide parts not in sldIdLst: %d' % len(sld_info['orphan_slides']))
-    except Exception as exc:
-        issues.append('presentation slide list unreadable: %s' % type(exc).__name__)
-    dup_shapes, missing_refs, layout_missing = [], [], []
-    for name in sorted(pkg.parts):
-        if not name.endswith('.xml') or not name.startswith(('ppt/slides/', 'ppt/notesSlides/')):
-            continue
-        root = pkg.xml(name)
-        rels = pkg.rels(name)
-        ids = {}
-        for nv in root.findall('.//p:cNvPr', NS):
-            sid = nv.get('id')
-            if sid is not None:
-                ids[sid] = ids.get(sid, 0) + 1
-        dups = sorted(k for k, v in ids.items() if v > 1)
-        if dups:
-            dup_shapes.append({'part': name, 'ids': dups})
-        for node, key, val in _rid_attrs(root):
-            if val not in rels:
-                missing_refs.append({'part': name, 'attribute': key, 'rId': val})
-        if name.startswith('ppt/slides/') and not any(t == RELS_SLIDE_LAYOUT for t, _ in rels.values()):
-            layout_missing.append(name)
-    if dup_shapes:
-        issues.append('duplicate shape ids: %d part(s)' % len(dup_shapes))
-    if missing_refs:
-        issues.append('unresolved relationship references: %d' % len(missing_refs))
-    if layout_missing:
-        issues.append('slides without slideLayout relationship: %d' % len(layout_missing))
-    return {'status': 'pass' if not issues else 'fail', 'issues': issues,
-            'warnings': warnings, 'parse_errors': parse_errors, 'sld_id_lst': sld_info,
-            'shape_id_duplicates': dup_shapes, 'missing_relationship_refs': missing_refs,
-            'slides_missing_layout_rel': layout_missing}
 def tx_text(tx):
     if tx is None:
         return ''
@@ -755,14 +646,8 @@ def cmd_edit(args):
     except (LookupError, KeyError, ValueError, TypeError) as e:
         print(json.dumps({'status': 'refused', 'reason': str(e), 'wrote': False}, ensure_ascii=False))
         sys.exit(2)
-    st = structure_check(pkg)
-    if st['status'] != 'pass':
-        print(json.dumps({'status': 'refused', 'reason': 'OOXML structure check failed: ' + '; '.join(st['issues']),
-                          'wrote': False, 'structure': st}, ensure_ascii=False))
-        sys.exit(2)
     pkg.save(args.out)
     print(json.dumps({'status': 'ok', 'out': args.out, 'changes': changes,
-                      'structure': {'status': st['status'], 'issues': st['issues']},
                       'pptx_content_sha256': content_sha(pkg)}, ensure_ascii=False, indent=1))
 def part_diff(b, a):
     out = []
@@ -775,12 +660,7 @@ def part_diff(b, a):
             out.append({'part': n, 'change': 'modified'})
     return out
 def find_soffice():
-    """Return (path, fallback_reason). Honors SOFFICE, then the system PATH.
-
-    SLIDES_DISABLE_RENDERER=1 forces the documented schematic fallback even on
-    machines with LibreOffice (used by selftest to exercise the no-renderer
-    path deterministically; it never claims a real export).
-    """
+    """Return (path, fallback_reason). Honors SOFFICE, then the system PATH."""
     env = (os.environ.get('SOFFICE') or '').strip()
     fallback = None
     if env:
@@ -788,9 +668,6 @@ def find_soffice():
         if p:
             return p, None
         fallback = ('SOFFICE=%s does not exist; fell back to system PATH lookup' % env)
-    if (os.environ.get('SLIDES_DISABLE_RENDERER') or '').strip().lower() in ('1', 'true', 'yes', 'on'):
-        reason = 'real renderer disabled by SLIDES_DISABLE_RENDERER=1'
-        return None, ((fallback + '; ') if fallback else '') + reason
     for c in ('soffice', 'libreoffice', '/usr/bin/soffice', '/usr/local/bin/soffice', '/opt/libreoffice/program/soffice'):
         p = shutil.which(c) or (c if os.path.exists(c) else None)
         if p:
@@ -897,9 +774,6 @@ def run_check(pptx, pdf, ops=None):
     res['checks']['zip_ok'] = pkg.bad is None
     res['checks']['slide_count'] = len(snaps)
     res['checks']['pptx_content_sha256'] = content_sha(pkg)
-    res['checks']['structure'] = structure_check(pkg)
-    if res['checks']['structure']['status'] != 'pass':
-        res['status'] = 'fail'
     res['checks']['native_tables'] = [ {'slide': s['slide'], 'name': t['name'], 'rows': len(t['rows']),
          'cols': len(t['rows'][0]) if t['rows'] else 0, 'bbox': t['bbox']} for s in snaps for t in s.get('tables', [])]
     try:
@@ -928,10 +802,7 @@ def run_check(pptx, pdf, ops=None):
                     if txt and (bx0 < rect.x0 - 1 or by0 < rect.y0 - 1 or bx1 > rect.x1 + 1 or by1 > rect.y1 + 1):
                         outside.append({'page': i + 1, 'text': txt[:80], 'bbox': [round(bx0, 1), round(by0, 1),
                                                  round(bx1, 1), round(by1, 1)]})
-        empty_pages = []
         for i in range(d.page_count):
-            if not d[i].get_text().strip() and not d[i].get_images():
-                empty_pages.append(i + 1)
             for f in d[i].get_fonts():
                 fonts.add(f[3])
                 try:
@@ -941,11 +812,10 @@ def run_check(pptx, pdf, ops=None):
                     not_embedded.append(f[3])
         res['checks']['pdf_text_missing_lines'] = mism
         res['checks']['pdf_text_outside_page'] = outside
-        res['checks']['pdf_empty_pages'] = empty_pages
         res['checks']['pdf_fonts'] = sorted(fonts)
         res['checks']['pdf_fonts_not_embedded'] = sorted(set(not_embedded))
         if mism or outside or not res['checks']['page_count_match'] \
-                or not fonts or not_embedded or empty_pages:
+                or not fonts or not_embedded:
             res['status'] = 'fail'
     except Exception as e:
         res['checks']['pdf_error'] = str(e)
@@ -990,30 +860,18 @@ def cmd_check(args):
         _cli_fail('invalid_input: cannot check %s: %s: %s' % (args.pptx, type(exc).__name__, exc))
     print(json.dumps(res, ensure_ascii=False, indent=1))
     sys.exit(0 if res['status'] == 'pass' else 2)
-def cmd_validate(args):
-    require_lxml()
-    try:
-        pkg = Pkg(args.pptx)
-    except Exception as exc:
-        _cli_fail('invalid_input: cannot read %s: %s: %s' % (args.pptx, type(exc).__name__, exc))
-    st = structure_check(pkg)
-    print(json.dumps({'pptx': args.pptx, 'status': st['status'], 'structure': st}, ensure_ascii=False, indent=1))
-    sys.exit(0 if st['status'] == 'pass' else 2)
 def cmd_run(args):
     from deliver import run
     run(args)
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest='cmd', required=True)
-    for name, req, opt in ( ('inspect', ('pptx',), ()), ('layouts', ('pptx',), ()), ('validate', ('pptx',), ()),
-            ('edit', ('--in:inp', '--out', '--ops'), ()),
+    for name, req, opt in ( ('inspect', ('pptx',), ()), ('layouts', ('pptx',), ()), ('edit', ('--in:inp', '--out', '--ops'), ()),
             ('render', ('--in:inp', '--pdf',), ('--png-dir',)), ('check', ('--pptx', '--pdf'), ('--ops',)),
-            ('run', ('--case', '--out'), ('--ops', '--work', '--workorder', '--verify'))):
+            ('run', ('--case', '--out'), ('--ops', '--work', '--workorder'))):
         p = sub.add_parser(name)
         for tok in req + opt:
-            if tok == '--verify':
-                p.add_argument(tok, action='store_true')
-            elif tok.startswith('--'):
+            if tok.startswith('--'):
                 key, _, dest = tok.partition(':')
                 p.add_argument(key, dest=dest or None, required=tok in req)
             else:
@@ -1035,8 +893,7 @@ def main():
                                            type=str(x.placeholder_format.type)) for x in l.placeholders])
                           for m in prs.slide_masters for l in m.slide_layouts], ensure_ascii=False, indent=1))
         return
-    {'inspect': cmd_inspect, 'edit': cmd_edit, 'render': cmd_render, 'check': cmd_check,
-     'validate': cmd_validate, 'run': cmd_run}[args.cmd](args)
+    {'inspect': cmd_inspect, 'edit': cmd_edit, 'render': cmd_render, 'check': cmd_check, 'run': cmd_run}[args.cmd](args)
 
 if __name__ == '__main__':
     main()

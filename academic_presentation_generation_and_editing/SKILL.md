@@ -11,7 +11,6 @@ description: Edit an existing PPTX with scoped title/notes changes or build one 
 
 ```sh
 python -B /skills/weekly-skill/scripts/ppt_edit.py run --case /input --out /app/output
-# 可选审计：尾部加 --verify，从同一输入重放并比对产物/审计表/契约字段
 ```
 
 `run` 先写一份字段齐全的 `result.json`，再自动寻找 `--workorder` 或 `artifacts/slide-workorder.json`（或 `case` 目录内含 `mode`/`request`/`starting_deck`/`target_template` 的工单 JSON）。编辑模式默认无需手写计划：
@@ -32,7 +31,7 @@ python -B /skills/weekly-skill/scripts/ppt_edit.py run --case /input --out /app/
             "sources": [{"file": "artifacts/report.pdf", "page": 2, "quote": "exact source words"}], "limitations": []}]}
 ```
 
-其他子命令：`inspect <pptx>`（列出每页对象/表格/备注/几何框）、`validate <pptx>`（OOXML 结构：XML 可解析、rId 完整、shape id 唯一、`sldIdLst` 顺序；失败退出 2）、`layouts <pptx>`（列出模板版式与槽位，需 python-pptx）、`edit --in --out --ops`（单次应用 ops 并写盘，写盘前先做结构校验）、`render --in --pdf [--png-dir]`（导出 PDF/PNG，失败时只写示意预览）、`check --pptx --pdf [--ops]`（对既有 PPTX+PDF 复检）。附带工具：`scripts/read_source.py <file> [--json]` 抽取带页码的原文与 sha256；`scripts/note_claims.py --text "..." --source file.txt` 独立核对数字/单位/多词术语（退出码 0 通过、1 不通过）。
+其他子命令：`inspect <pptx>`（列出每页对象/表格/备注/几何框）、`layouts <pptx>`（列出模板版式与槽位，需 python-pptx）、`edit --in --out --ops`（单次应用 ops 并写盘）、`render --in --pdf [--png-dir]`（导出 PDF/PNG，失败时只写示意预览）、`check --pptx --pdf [--ops]`（对既有 PPTX+PDF 复检）。附带工具：`scripts/read_source.py <file> [--json]` 抽取带页码的原文与 sha256；`scripts/note_claims.py --text "..." --source file.txt` 独立核对数字/单位/多词术语（退出码 0 通过、1 不通过）。
 
 ## 依赖与真实降级
 
@@ -57,11 +56,11 @@ python -B /skills/weekly-skill/scripts/ppt_edit.py run --case /input --out /app/
 
 ## 输出与复核
 
-输出位于 `/app/output`：`presentation.pptx`、`presentation.pdf`（仅真实导出且内容通过校验时存在）、`page-01.png ...`、`result.json`，以及 `work/plan.json`（供复跑）；编辑模式另有 `edit_scope.json`（授权范围与允许部件）与 `diff_report.json`（逐部件/逐字段差异证据）。`result.json` 从第一次落盘起就包含全部字段：`case_id`、`status`、`stage`、`editable_source`、`export_artifact`、`content_map`、`compliance_checks`、`exceptions`、`exception_categories`、`blocked_fabrication`、`limitations`、`changes`、`uncertainty`、`preview_mode`、`verify`、`input_sha256`、`pptx_sha256`、`pptx_content_sha256`、`pdf_sha256`，并按案例 `output_contract` 补齐字段（常见别名 `final_state`/`deck`/`pdf`/`page_map`/`checks`/`errors`/`limits` 与同义字段同步；无法映射的字段置 `null` 并在 `limitations` 注明）。`case.json` 缺失或无法解析时 `case_id="unknown"`。`--verify` 的结果写入 `verify`；不一致时 `status="fail"`、`stage="verify"` 并追加 `invalid_input: verify replay mismatch: ...`。
+输出位于 `/app/output`：`presentation.pptx`、`presentation.pdf`（仅真实导出且内容通过校验时存在）、`page-01.png ...`、`result.json`，以及 `work/plan.json`（供复跑）。`result.json` 从第一次落盘起就包含全部字段：`case_id`、`status`、`editable_source`、`export_artifact`、`content_map`、`compliance_checks`、`exceptions`、`exception_categories`、`blocked_fabrication`、`limitations`、`changes`、`uncertainty`、`preview_mode`、`input_sha256`、`pptx_sha256`、`pptx_content_sha256`、`pdf_sha256`，并按案例 `output_contract` 补齐字段（常见别名 `final_state`/`deck`/`pdf`/`page_map`/`checks`/`errors`/`limits` 与同义字段同步；无法映射的字段置 `null` 并在 `limitations` 注明）。`case.json` 缺失或无法解析时 `case_id="unknown"`。
 
 - `status`：无任何异常时用工单完成词（支持 `status_on_completion`/`completion_status`/`success_status` 键与 `status X on completion` 短语，默认 `success`），否则 `partial`；缺 lxml 为 `failed`。
 - `content_map`：每页含 `slide`、`title`、`claim`、`notes`、`seconds`、`sources`、`changes`、`checks`（引文匹配、版式解析、备注存在/支持、生成模式幻灯片文字/表格溯源与计划一致性、PDF 该页文字、预览存在、`preview_present`）、`tables`、`layout`、`limitations`、`offending_strings`，有预览时另有 `preview`/`preview_kind`（`rendered-pdf` 或 `ooxml-schematic`）。
-- `compliance_checks`：`changed_parts`、`changed_parts_authorized`、`edited_pages`、`untouched_pages`、`untouched_pages_byte_identical`、`untouched_pages_drifted_parts`、`untouched_page_sha256`、`structural_pass`、`structure`（XML 可解析、rId 完整、shape id 唯一、`sldIdLst` 顺序）、`ghost_deck`（标题主线检查）、`edit_scope`/`diff_report`（编辑范围与差异证据摘要）、模板一致性（`template_parts_match`、`template_added_parts`）、`layout_names_match`、`build_reports`、`slide_count`、`total_seconds`、`source_files`、`ooxml` 预检（XML 合法、关系完整、越界、文本拟合、整页位图、中文字体回退）、`renderer`、`renderer_fallback`、`preview_only`、`preview_png`/`preview_warnings`，真实渲染时另有 `pdf`（页数/嵌入字体/越界/逐行文字）与 `untouched_pages_render_identical`。
+- `compliance_checks`：`changed_parts`、`changed_parts_authorized`、`edited_pages`、`untouched_pages`、`untouched_pages_byte_identical`、`untouched_pages_drifted_parts`、`untouched_page_sha256`、`structural_pass`、模板一致性（`template_parts_match`、`template_added_parts`）、`layout_names_match`、`build_reports`、`slide_count`、`total_seconds`、`source_files`、`ooxml` 预检（XML 合法、关系完整、越界、文本拟合、整页位图、中文字体回退）、`renderer`、`renderer_fallback`、`preview_only`、`preview_png`/`preview_warnings`，真实渲染时另有 `pdf`（页数/嵌入字体/越界/逐行文字）与 `untouched_pages_render_identical`。
 - 确定性：同一输入复跑，`presentation.pptx`、`result.json`、`page-*.png`、`work/plan.json` 逐字节一致（`Pkg.save` 固定 ZIP 时间戳）；`pptx_content_sha256` 为按部件名排序的内容哈希。唯一允许的非确定字节是 PDF 的创建时间元数据（真实 LibreOffice 导出与示意预览 PDF 均如此），比对 PDF 请用内容或页面像素。
 - `limitations`：源文献限制原句、逐页计划限制、未授权页空备注/预存备注说明、表格缩放说明、渲染/字体边界与人工复核边界。
 
@@ -80,15 +79,10 @@ python -B /skills/weekly-skill/scripts/ppt_edit.py run --case /input --out /app/
 ## 局部编辑边界与失败处理
 
 - 编辑模式严格遵守“仅改授权页”：只重写被授权对象的 slide XML 与对应 notesSlide XML（授权页原本无备注而工单要求写备注时，才新建 notesSlide 及其关系与 `[Content_Types].xml` 登记）。未授权页（含原本空备注的页）XML 逐字节不变、绝不擅自补写。
-- **编辑范围契约**：workorder 或 `--ops` 可写 `edit_scope`（`pages`/`authorized_pages`/`editable_pages`、`fields`/`allowed_fields`，字段别名 `text`/`title`/`body`/`slide_text` 与 `notes`/`speaker_notes`）。越界页或越界字段在写盘前拒绝（退出 2，`compliance_checks.edit_scope.status="refused"`，原因写入 `limitations`，不产出 `presentation.pptx`）。
-- **差异证据**：编辑模式固定写出 `edit_scope.json`（`schema=edit_scope/v1`：授权页、字段、允许部件、未改页；有显式范围时另记 `declared_policy`）与 `diff_report.json`（`schema=diff_report/v1`：`changed_parts`、`unauthorized_changed_parts`、`field_changes`、`unexpected_field_changes`、`outside_scope_pages_byte_identical`、`in_scope_fields_only`）。未声明的字段变化报 `invalid_input: unexpected field changes beyond declared edits: ...`。
-- **改后即结构校验**：每次编辑/生成后运行包级校验并写入 `compliance_checks.structure`；失败报 `corrupt_package: OOXML structure check failed: ...`，`renderer="withheld-structure"`，不导出预览/PDF。
-- **Ghost deck / action title**：`compliance_checks.ghost_deck` 检查标题主线；生成模式检查全部页，编辑模式只检查被改页；空标题、纯主题标签（如 `Results`）、过短或重复标题记非阻断 warning 并写入 `limitations`。
 - **未授权页原本无备注记入非阻断 `limitations`**（该页 `checks.notes_present=false`、`notes_untouched_preexisting=true`），不写入阻断 `exceptions`，整稿仍可达成功状态；仅授权编辑页缺备注或 create 模式任一页缺备注才报 `missing_notes:`。未授权页既有的空/短/越界备注同样只记录为非阻断说明。
 - 一旦发现伪造内容（未支持数字/单位、不可核验引文 `quote not found on page P`、未否定显著性断言），强制 `export_artifact=null`、`preview_mode=null`、不导出 PDF/预览，并在 `blocked_fabrication.pages` / `offending_strings` 记录明细；诊断用 `presentation.pptx` 仍落盘，各页 `checks.content_blocked=true`、`did_not_export_invalid=true`。
 - `exceptions` 分类前缀：`anchor_mismatch:`（旧值/锚点不匹配、缺 `old_text`/`old_notes`）、`unsupported_content:`（未支持数字/单位/术语、引文不成立、导出被拦截）、`missing_notes:`（授权页备注缺失或漏要点）、`renderer_unavailable:`（无真实渲染器或 PDF 校验失败）、`missing_dependency:`（缺 lxml / layouts 缺 python-pptx）、`corrupt_package:`（起始稿或模板不是合法 PPTX）、`invalid_input:`（缺工单、路径越界、越界页号、ops 无法解析、表格过密等）。
-- `--verify`：从同一 `--case`/`--ops` 重放到临时目录，比对 `presentation.pptx` 字节/内容哈希、`result.json` 审计字段与契约字段（忽略 `pdf_sha256` 与 `verify` 自身）。通过写 `verify.status="pass"`；不一致写 `verify.status="fail"`、`status="fail"`、`stage="verify"` 并追加 `invalid_input: verify replay mismatch: ...`，退出 2。
-- 退出码：`run` 0（全部通过）、2（partial/拒绝/校验失败/verify 失败，含仅因缺渲染器降级或 `status="failed"`）；`render` 0（真实导出并出 PNG）、3（仅示意预览或渲染失败）、2（输入不可读）；`check` 0（通过）、2（不通过或输入不可读）；`validate` 0（通过）或 2（结构失败/输入不可读）；`edit`/`inspect`/`layouts` 0（成功）或 2；`read_source` 0 或 2；`note_claims` 0（通过）或 1（不通过）。`--out`/`--work` 位于 `--case` 之内会被拒绝（退出 2，打印 `{"status": "refused"}`，不写盘）。
+- 退出码：`run` 0（全部通过）、2（partial/拒绝/校验失败，含仅因缺渲染器降级或 `status="failed"`）；`render` 0（真实导出并出 PNG）、3（仅示意预览或渲染失败）、2（输入不可读）；`check` 0（通过）、2（不通过或输入不可读）；`edit`/`inspect`/`layouts` 0（成功）或 2；`read_source` 0 或 2；`note_claims` 0（通过）或 1（不通过）。`--out`/`--work` 位于 `--case` 之内会被拒绝（退出 2，打印 `{"status": "refused"}`，不写盘）。
 
 ## 已知限制
 
@@ -98,8 +92,7 @@ python -B /skills/weekly-skill/scripts/ppt_edit.py run --case /input --out /app/
 - 自动布局估算（越界、文本拟合、表格缩放）是启发式；无 LibreOffice 时 `ooxml-preview.pdf` 与 `page-*.png` 只是几何示意（缺字体时字形可能不全），不是 Office 渲染结果，必须用真实 PowerPoint/LibreOffice 打开做逐页视觉复核。
 - 中文字体只在主题未声明 Hans 字体时给 `cjk_font_fallback` 提示；实际字形仍需人工核对。
 - 抽取式自动备注只覆盖方法/结果/限制原句，不构成完整科学解释。
-- 结构校验是包级静态检查，不替代 PowerPoint/LibreOffice 打开时的修复提示；ghost-deck 与标题长度规则是启发式；`--verify` 重放不替代人工视觉复核。
 
 ## 自测
 
-`python -B /skills/weekly-skill/selftest.py` 只用标准库驱动真实 CLI，在临时目录合成 4 页起始稿、真实模板、2 页 PDF、纯 XML 最小 4 页稿与工单，覆盖编辑/生成/伪造拦截/缺失 lxml/缺渲染器降级/坏输入/复跑确定性/编辑范围与差异证据/结构校验/ghost deck/`--verify`/目录零写入；实测记录见 `VALIDATION.md`。
+`python -B /skills/weekly-skill/selftest.py` 只用标准库驱动真实 CLI，在临时目录合成 4 页起始稿、真实模板、2 页 PDF 与工单，覆盖编辑/生成/伪造拦截/缺失 lxml/缺渲染器降级/坏输入/复跑确定性/目录零写入；实测记录见 `VALIDATION.md`。

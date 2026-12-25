@@ -13,7 +13,6 @@ Run:  python -B selftest.py            (set PYTHONDONTWRITEBYTECODE=1 as well)
 Exit: 0 = every executed check passed; 1 = at least one FAIL.
 """
 import hashlib
-import html
 import json
 import os
 import shutil
@@ -155,17 +154,6 @@ def load(path):
         return None
 
 
-def result_without_volatile(res):
-    """Compare result.json ignoring hashes that real PDF renderers timestamp."""
-    return {k: v for k, v in (res or {}).items() if k not in ('pdf_sha256', 'verify')}
-
-
-def rc_matches_status(rc, res):
-    """Exit 0 = complete, exit 2 = partial/failed (renderer availability changes which)."""
-    st = (res or {}).get('status')
-    return (rc == 0 and st not in ('partial', 'fail')) or (rc == 2 and st in ('partial', 'fail'))
-
-
 def fingerprint(root):
     out = {}
     for p in sorted(Path(root).rglob('*')):
@@ -262,194 +250,6 @@ def deps_missing():
     return missing
 
 
-# --------------------------------------------------------------------------- R8 minimal fixture
-A_NS = 'http://schemas.openxmlformats.org/drawingml/2006/main'
-P_NS = 'http://schemas.openxmlformats.org/presentationml/2006/main'
-R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
-PKG_NS = 'http://schemas.openxmlformats.org/package/2006/relationships'
-CT_NS = 'http://schemas.openxmlformats.org/package/2006/content-types'
-
-R8_SOURCE = (
-    'Methods\n'
-    'All samples were measured in triplicate (n = 3) in a shared water bath at 25 \u00b0C.\n'
-    'Fluence was 8.4 mJ/cm\u00b2 at the sample surface for every run.\n'
-    'Results\n'
-    'Median degradation reached 0.80 after 30 min with catalyst X.\n'
-    'Signal drift stayed below 0.3 dB during each run.\n'
-    'Limitations\n'
-    'Only 3 paired runs were completed, so the interval is descriptive.\n'
-)
-R8_SLIDES = [
-    ('Photocatalytic degradation of probe A',
-     ['Group meeting report', 'Catalyst X under visible light'],
-     'Opening frame: the question and why it matters.'),
-    ('Methods: triplicate runs in a shared water bath',
-     ['Samples measured in triplicate (n = 3)', 'Shared water bath at 25 \u00b0C', 'Fluence 8.4 mJ/cm\u00b2'],
-     'Methods summary for the group.'),
-    ('Results: degradation kinetics',
-     ['Median degradation 0.80 after 30 min', '95% confidence interval 0.74 to 0.86', 'Signal drift below 0.3 dB'],
-     'Old note placeholder that should be replaced.'),
-    ('Limitations', [], None),
-]
-R8_OPS = {
-    'mode': 'edit', 'starting_deck': 'artifacts/starting_deck.pptx', 'total_seconds': 300,
-    'edits': [
-        {'op': 'set_text', 'slide': 3, 'target': {'id': '2', 'placeholder': 'title'},
-         'old_text': 'Results: degradation kinetics',
-         'new_text': 'Results: catalyst X at 8.4 mJ/cm\u00b2'},
-        {'op': 'set_notes', 'slide': 3, 'mode': 'replace',
-         'old_notes': 'Old note placeholder that should be replaced.',
-         'new_notes': 'Median degradation reached 0.80 after 30 min with catalyst X. '
-                      'Signal drift stayed below 0.3 dB during each run.'},
-    ],
-}
-R8_CONTRACT = ['case_id', 'status', 'editable_source', 'export_artifact', 'content_map',
-               'compliance_checks', 'exceptions', 'limitations', 'preview_mode',
-               'final_state', 'deck', 'pdf', 'page_map', 'checks', 'errors', 'limits',
-               'custom_field']
-
-
-def _mini_run(text):
-    return '<a:p><a:r><a:rPr lang="en-US" sz="2400"/><a:t>%s</a:t></a:r></a:p>' % html.escape(text or '', quote=False)
-
-
-def _mini_group():
-    return ('<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
-            '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/>'
-            '<a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>')
-
-
-def _mini_sp(sid, name, typ, idx, lines):
-    body = ''.join(_mini_run(ln) for ln in (lines or [])) or '<a:p><a:endParaRPr lang="en-US"/></a:p>'
-    ph = '<p:ph type="%s"%s/>' % (typ, (' idx="%s"' % idx) if idx is not None else '')
-    geo = (457200, 274638, 8229600, 1143000) if typ in ('title', 'ctrTitle') else (457200, 1600200, 8229600, 4525963)
-    return ('<p:sp><p:nvSpPr><p:cNvPr id="%s" name="%s"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr>'
-            '<p:nvPr>%s</p:nvPr></p:nvSpPr>'
-            '<p:spPr><a:xfrm><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm></p:spPr>'
-            '<p:txBody><a:bodyPr/><a:lstStyle/>%s</p:txBody></p:sp>'
-            % (sid, html.escape(name), ph, geo[0], geo[1], geo[2], geo[3], body))
-
-
-def _mini_theme():
-    return ('<a:theme xmlns:a="%s" name="Office Theme"><a:themeElements>'
-            '<a:clrScheme name="Office">'
-            '<a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>'
-            '<a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>'
-            '<a:dk2><a:srgbClr val="44546A"/></a:dk2><a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>'
-            '<a:accent1><a:srgbClr val="4472C4"/></a:accent1><a:accent2><a:srgbClr val="ED7D31"/></a:accent2>'
-            '<a:accent3><a:srgbClr val="A5A5A5"/></a:accent3><a:accent4><a:srgbClr val="FFC000"/></a:accent4>'
-            '<a:accent5><a:srgbClr val="5B9BD5"/></a:accent5><a:accent6><a:srgbClr val="70AD47"/></a:accent6>'
-            '<a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink>'
-            '</a:clrScheme>'
-            '<a:fontScheme name="Office"><a:majorFont><a:latin typeface="Calibri"/><a:ea typeface=""/>'
-            '<a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/>'
-            '<a:cs typeface=""/></a:minorFont></a:fontScheme>'
-            '<a:fmtScheme name="Office">'
-            '<a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>'
-            '<a:lnStyleLst><a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>'
-            '<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>'
-            '<a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst>'
-            '</a:fmtScheme></a:themeElements></a:theme>' % A_NS)
-
-
-def make_minimal_deck(path, slides=R8_SLIDES, duplicate_id=False):
-    """Hand-built 4-slide PPTX (no python-pptx) so R8 checks can run anywhere."""
-    n = len(slides)
-    parts = {}
-    types = ['<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>',
-             '<Default Extension="xml" ContentType="application/xml"/>',
-             '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>',
-             '<Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>',
-             '<Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>',
-             '<Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>']
-    for i in range(1, n + 1):
-        types.append('<Override PartName="/ppt/slides/slide%d.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>' % i)
-        if slides[i - 1][2] is not None:
-            types.append('<Override PartName="/ppt/notesSlides/notesSlide%d.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"/>' % i)
-    parts['[Content_Types].xml'] = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="%s">%s</Types>'
-                                    % (CT_NS, ''.join(types))).encode('utf-8')
-    parts['_rels/.rels'] = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="%s">'
-                            '<Relationship Id="rId1" Type="%s/officeDocument" Target="ppt/presentation.xml"/>'
-                            '</Relationships>' % (PKG_NS, R_NS)).encode('utf-8')
-    sldids = ''.join('<p:sldId id="%d" r:id="rId%d"/>' % (256 + i - 1, i + 1) for i in range(1, n + 1))
-    parts['ppt/presentation.xml'] = (
-        '<p:presentation xmlns:a="%s" xmlns:r="%s" xmlns:p="%s">'
-        '<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>'
-        '<p:sldIdLst>%s</p:sldIdLst><p:sldSz cx="12192000" cy="6858000" type="screen16x9"/>'
-        '<p:notesSz cx="6858000" cy="9144000"/></p:presentation>' % (A_NS, R_NS, P_NS, sldids)).encode('utf-8')
-    prels = ['<Relationship Id="rId1" Type="%s/slideMaster" Target="slideMasters/slideMaster1.xml"/>' % R_NS]
-    for i in range(1, n + 1):
-        prels.append('<Relationship Id="rId%d" Type="%s/slide" Target="slides/slide%d.xml"/>' % (i + 1, R_NS, i))
-    parts['ppt/_rels/presentation.xml.rels'] = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="%s">%s</Relationships>'
-                                                % (PKG_NS, ''.join(prels))).encode('utf-8')
-    parts['ppt/slideMasters/slideMaster1.xml'] = (
-        '<p:sldMaster xmlns:a="%s" xmlns:r="%s" xmlns:p="%s"><p:cSld name="Master"><p:spTree>%s</p:spTree></p:cSld>'
-        '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" '
-        'accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>'
-        '<p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst></p:sldMaster>'
-        % (A_NS, R_NS, P_NS, _mini_group())).encode('utf-8')
-    parts['ppt/slideMasters/_rels/slideMaster1.xml.rels'] = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="%s">'
-        '<Relationship Id="rId1" Type="%s/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
-        '<Relationship Id="rId2" Type="%s/theme" Target="../theme/theme1.xml"/></Relationships>'
-        % (PKG_NS, R_NS, R_NS)).encode('utf-8')
-    parts['ppt/slideLayouts/slideLayout1.xml'] = (
-        '<p:sldLayout xmlns:a="%s" xmlns:r="%s" xmlns:p="%s" type="obj" preserve="1">'
-        '<p:cSld name="Title and Content"><p:spTree>%s%s%s</p:spTree></p:cSld>'
-        '<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>'
-        % (A_NS, R_NS, P_NS, _mini_group(),
-           _mini_sp('2', 'Title 1', 'title', None, []),
-           _mini_sp('3', 'Content Placeholder 2', 'body', '1', []))).encode('utf-8')
-    parts['ppt/slideLayouts/_rels/slideLayout1.xml.rels'] = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="%s">'
-        '<Relationship Id="rId1" Type="%s/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>'
-        % (PKG_NS, R_NS)).encode('utf-8')
-    parts['ppt/theme/theme1.xml'] = _mini_theme().encode('utf-8')
-    for i, (title, body, notes) in enumerate(slides, 1):
-        sid_body = '2' if duplicate_id and i == 1 else '3'
-        parts['ppt/slides/slide%d.xml' % i] = (
-            '<p:sld xmlns:a="%s" xmlns:r="%s" xmlns:p="%s"><p:cSld><p:spTree>%s%s%s</p:spTree></p:cSld>'
-            '<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>'
-            % (A_NS, R_NS, P_NS, _mini_group(),
-               _mini_sp('2', 'Title 1', 'title', None, [title]),
-               _mini_sp(sid_body, 'Content Placeholder 2', 'body', '1', body))).encode('utf-8')
-        srels = ['<Relationship Id="rId1" Type="%s/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>' % R_NS]
-        if notes is not None:
-            srels.append('<Relationship Id="rId2" Type="%s/notesSlide" Target="../notesSlides/notesSlide%d.xml"/>' % (R_NS, i))
-            parts['ppt/notesSlides/notesSlide%d.xml' % i] = (
-                '<p:notes xmlns:a="%s" xmlns:r="%s" xmlns:p="%s"><p:cSld><p:spTree>%s'
-                '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes Placeholder 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr>'
-                '<p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/>'
-                '<p:txBody><a:bodyPr/><a:lstStyle/>%s</p:txBody></p:sp></p:spTree></p:cSld></p:notes>'
-                % (A_NS, R_NS, P_NS, _mini_group(), _mini_run(notes))).encode('utf-8')
-            parts['ppt/notesSlides/_rels/notesSlide%d.xml.rels' % i] = (
-                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="%s">'
-                '<Relationship Id="rId1" Type="%s/slide" Target="../slides/slide%d.xml"/></Relationships>'
-                % (PKG_NS, R_NS, i)).encode('utf-8')
-        parts['ppt/slides/_rels/slide%d.xml.rels' % i] = (
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="%s">%s</Relationships>'
-            % (PKG_NS, ''.join(srels))).encode('utf-8')
-    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
-        for name in sorted(parts):
-            zi = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-            zi.compress_type = zipfile.ZIP_DEFLATED
-            z.writestr(zi, parts[name])
-
-
-def make_r8_case(root, duplicate_id=False):
-    root = Path(root)
-    art = root / 'artifacts'
-    art.mkdir(parents=True, exist_ok=True)
-    make_minimal_deck(art / 'starting_deck.pptx', duplicate_id=duplicate_id)
-    (art / 'source.txt').write_text(R8_SOURCE, encoding='utf-8')
-    (root / 'case.json').write_text(json.dumps({
-        'case_id': 'SYN-R8-001',
-        'output_contract': {'required': R8_CONTRACT},
-    }, ensure_ascii=False, indent=1), encoding='utf-8')
-    (root / 'ops.json').write_text(json.dumps(R8_OPS, ensure_ascii=False, indent=1), encoding='utf-8')
-    return root
-
-
 # --------------------------------------------------------------------------- sections
 def section_edit(r, tmp):
     case = make_case(tmp / 'case_edit')
@@ -543,7 +343,7 @@ def section_edit(r, tmp):
     res_b = load(out_b / 'result.json')
     r.ok('edit: rerun is byte-identical (presentation.pptx, result.json, page PNGs)',
          rc2 == rc and (out / 'presentation.pptx').read_bytes() == (out_b / 'presentation.pptx').read_bytes()
-         and result_without_volatile(res) == result_without_volatile(res_b)
+         and res == res_b
          and all((out / ('page-%02d.png' % i)).read_bytes() == (out_b / ('page-%02d.png' % i)).read_bytes()
                  for i in (1, 2, 3, 4)),
          res['pptx_content_sha256'][:16])
@@ -655,7 +455,7 @@ def section_create(r, tmp):
     res_b = load(out_b / 'result.json')
     r.ok('create: rerun byte-identical (presentation.pptx, result.json, PNGs); preview PDF may carry timestamps',
          rc2 == rc and (out / 'presentation.pptx').read_bytes() == (out_b / 'presentation.pptx').read_bytes()
-         and result_without_volatile(res) == result_without_volatile(res_b)
+         and res == res_b
          and all((out / ('page-%02d.png' % i)).read_bytes() == (out_b / ('page-%02d.png' % i)).read_bytes()
                  for i in (1, 2, 3, 4)),
          'content_sha %s' % res['pptx_content_sha256'][:16])
@@ -785,7 +585,7 @@ def section_edit_variants(r, tmp, edit_case, edit_out):
     res = load(out / 'result.json')
     c, cm = res['compliance_checks'], res['content_map']
     r.ok('cn: Chinese title instruction parsed; notes created for a slide that had none',
-         rc_matches_status(rc, res) and se == '' and cm[2]['title'] == '\u7ed3\u679c\uff1a\u50ac\u5316\u5242\u7684\u964d\u89e3\u52a8\u529b\u5b66'
+         rc == 2 and se == '' and cm[2]['title'] == '\u7ed3\u679c\uff1a\u50ac\u5316\u5242\u7684\u964d\u89e3\u52a8\u529b\u5b66'
          and '0.80' in cm[2]['notes'] and '25 \u00b0C' in cm[2]['notes'] and cm[2]['checks']['notes_present'] is True
          and [ch['kind'] for ch in res['changes']] == ['text', 'notes'], (cm[2]['title'], res['exceptions']))
     r.ok('cn: new notesSlide + rels + content types are the only changed parts, all authorized',
@@ -813,7 +613,7 @@ def section_edit_variants(r, tmp, edit_case, edit_out):
     res = load(out / 'result.json')
     c, cm = res['compliance_checks'], res['content_map']
     r.ok('explicit ops: only slide3.xml changes; notes untouched even though the workorder mentions notes',
-         rc_matches_status(rc, res) and [p['part'] for p in c['changed_parts']] == ['ppt/slides/slide3.xml']
+         rc == 2 and [p['part'] for p in c['changed_parts']] == ['ppt/slides/slide3.xml']
          and c['changed_parts_authorized'] is True and c['untouched_pages_byte_identical'] is True
          and cm[2]['title'] == 'Results: catalyst X at 8.4 mJ/cm\u00b2'
          and cm[2]['notes'] == 'Old note placeholder that should be replaced.'
@@ -829,7 +629,7 @@ def section_edit_variants(r, tmp, edit_case, edit_out):
     res = load(out / 'result.json')
     c, cm = res['compliance_checks'], res['content_map']
     r.ok('explicit ops: authorized empty-notes slide 4 gains notes; slides 1-3 stay byte-identical',
-         rc_matches_status(rc, res) and 'ppt/notesSlides/notesSlide4.xml' in [p['part'] for p in c['changed_parts']]
+         rc == 2 and 'ppt/notesSlides/notesSlide4.xml' in [p['part'] for p in c['changed_parts']]
          and c['changed_parts_authorized'] is True and c['untouched_pages'] == [1, 2, 3]
          and c['untouched_pages_byte_identical'] is True and cm[3]['checks']['notes_present'] is True
          and cm[3]['checks']['notes_supported'] is True and '120 mg/L' in cm[3]['notes']
@@ -1011,225 +811,6 @@ def section_render_check(r, tmp, edit_out):
         r.skip('render: schematic PNG content check', 'Pillow missing')
 
 
-def _r8_run(case, out, *extra):
-    return run_cli(EDIT, ['run', '--case', str(case), '--out', str(out), '--ops', 'ops.json', *extra],
-                   env_extra={'SLIDES_DISABLE_RENDERER': '1'})
-
-
-def section_r8(r, tmp):
-    """R8: edit-scope contract, diff evidence, structure check, ghost deck, --verify."""
-    case = make_r8_case(tmp / 'case_r8')
-    out = tmp / 'out_r8'
-    rc, so, se = _r8_run(case, out)
-    res = load(out / 'result.json')
-    c = (res or {}).get('compliance_checks', {})
-    scope = load(out / 'edit_scope.json')
-    diff = load(out / 'diff_report.json')
-    r.ok('r8: exit 2 partial with only renderer_unavailable; full schema incl. stage/verify',
-         rc == 2 and se == '' and isinstance(res, dict) and res['status'] == 'partial'
-         and res['exceptions'] == [RENDERER_MSG] and res['exception_categories'] == ['renderer_unavailable']
-         and all(k in res for k in BASE_KEYS + ('stage', 'verify')), (rc, (res or {}).get('exceptions')))
-    r.ok('r8: edit_scope.json + diff_report.json written and referenced from compliance_checks',
-         isinstance(scope, dict) and isinstance(diff, dict)
-         and c.get('edit_scope', {}).get('document') == 'edit_scope.json'
-         and c.get('diff_report', {}).get('document') == 'diff_report.json')
-    r.ok('r8: edit_scope declares authorized pages/fields/parts and untouched pages',
-         scope.get('schema') == 'edit_scope/v1' and scope.get('case_id') == 'SYN-R8-001'
-         and scope.get('authorized_pages') == [3] and scope.get('authorized_fields') == ['notes', 'text']
-         and scope.get('allowed_parts') == ['ppt/notesSlides/notesSlide3.xml', 'ppt/slides/slide3.xml']
-         and scope.get('untouched_pages') == [1, 2, 4] and len(scope.get('edits', [])) == 2
-         and scope.get('starting_deck_sha256') == res.get('input_sha256')
-         and scope.get('rules', {}).get('outside_scope', '').startswith('byte-identical'), scope)
-    a = zip_parts(case / 'artifacts' / 'starting_deck.pptx')
-    b = zip_parts(out / 'presentation.pptx')
-    ind = []
-    for n in sorted(set(a) | set(b)):
-        if n not in a:
-            ind.append({'part': n, 'change': 'added'})
-        elif n not in b:
-            ind.append({'part': n, 'change': 'removed'})
-        elif a[n] != b[n]:
-            ind.append({'part': n, 'change': 'modified'})
-    r.ok('r8: diff_report changed_parts matches independent zip diff (2 parts) and passes',
-         diff.get('changed_parts') == ind and len(ind) == 2
-         and diff.get('unauthorized_changed_parts') == []
-         and diff.get('outside_scope_pages_byte_identical') is True
-         and diff.get('in_scope_fields_only') is True
-         and diff.get('unexpected_field_changes') == [] and diff.get('status') == 'pass',
-         diff.get('changed_parts'))
-    fc = diff.get('field_changes', [])
-    kinds = sorted((x.get('slide'), x.get('field')) for x in fc)
-    text_fc = [x for x in fc if x.get('field') == 'text']
-    note_fc = [x for x in fc if x.get('field') == 'notes']
-    r.ok('r8: diff_report field_changes prove only declared slide-3 text+notes changed',
-         kinds == [(3, 'notes'), (3, 'text')] and len(fc) == 2
-         and all(x.get('declared') is True for x in fc)
-         and text_fc and text_fc[0].get('old') == 'Results: degradation kinetics'
-         and text_fc[0].get('new') == 'Results: catalyst X at 8.4 mJ/cm\xb2'
-         and note_fc and note_fc[0].get('old', '').startswith('Old note placeholder')
-         and '0.80' in note_fc[0].get('new', ''), fc)
-    untouched_same = all(
-        a.get('ppt/slides/slide%d.xml' % k) == b.get('ppt/slides/slide%d.xml' % k)
-        and a.get('ppt/notesSlides/notesSlide%d.xml' % k) == b.get('ppt/notesSlides/notesSlide%d.xml' % k)
-        for k in (1, 2, 4))
-    r.ok('r8: out-of-scope slide/notes parts byte-identical (independent zip diff)',
-         untouched_same and 'ppt/notesSlides/notesSlide4.xml' not in b)
-    st = c.get('structure', {})
-    r.ok('r8: OOXML structure check recorded in compliance_checks (parse/rId/shape ids/sldIdLst)',
-         st.get('status') == 'pass' and st.get('issues') == [] and st.get('parse_errors') == []
-         and st.get('shape_id_duplicates') == [] and st.get('missing_relationship_refs') == []
-         and st.get('slides_missing_layout_rel') == []
-         and st.get('sld_id_lst', {}).get('order') == ['ppt/slides/slide%d.xml' % i for i in (1, 2, 3, 4)], st)
-    gd = c.get('ghost_deck', {})
-    r.ok('r8: ghost-deck check judges only authored page 3 and passes',
-         gd.get('status') == 'pass' and gd.get('authored_pages') == [3] and gd.get('flags') == []
-         and 'Results: catalyst X at 8.4 mJ/cm\xb2' in gd.get('title_only_story', ''), gd)
-    r.ok('r8: compliance edit_scope/diff_report summaries agree with documents',
-         c.get('edit_scope', {}).get('status') == 'written'
-         and c.get('edit_scope', {}).get('authorized_pages') == [3]
-         and c.get('edit_scope', {}).get('outside_scope_byte_identical') is True
-         and c.get('diff_report', {}).get('status') == 'pass'
-         and c.get('diff_report', {}).get('changed_parts') == 2
-         and c.get('diff_report', {}).get('field_changes') == 2
-         and c.get('diff_report', {}).get('in_scope_fields_only') is True)
-    r.ok('r8: output_contract aliases synced (status/deck/pdf/page_map/checks/errors/limits)',
-         res.get('final_state') == res.get('status') and res.get('deck') == res.get('editable_source')
-         and res.get('pdf') == res.get('export_artifact') and res.get('page_map') == res.get('content_map')
-         and res.get('checks') == res.get('compliance_checks') and res.get('errors') == res.get('exceptions')
-         and res.get('limits') == res.get('limitations'))
-    r.ok('r8: unmapped contract field stays null and is recorded in limitations',
-         'custom_field' in res and res['custom_field'] is None
-         and any('Unmapped contract field left null: custom_field' in x for x in res['limitations']))
-    # edit subcommand validates OOXML structure before saving
-    edited_out = tmp / 'edited_r8.pptx'
-    rc_e, so_e, se_e = run_cli(EDIT, ['edit', '--in', str(case / 'artifacts' / 'starting_deck.pptx'),
-                                      '--out', str(edited_out), '--ops', str(case / 'ops.json')])
-    ed = load_text(so_e)
-    r.ok('r8: edit subcommand reports OOXML structure pass before saving',
-         rc_e == 0 and se_e == '' and isinstance(ed, dict) and ed.get('status') == 'ok'
-         and ed.get('structure', {}).get('status') == 'pass' and ed.get('structure', {}).get('issues') == []
-         and edited_out.is_file(), ed)
-    # rerun determinism includes the new evidence files
-    out_b = tmp / 'out_r8_b'
-    rc2, so2, se2 = _r8_run(case, out_b)
-    r.ok('r8: rerun byte-identical incl. edit_scope.json/diff_report.json',
-         rc2 == rc and se2 == ''
-         and (out / 'presentation.pptx').read_bytes() == (out_b / 'presentation.pptx').read_bytes()
-         and (out / 'result.json').read_bytes() == (out_b / 'result.json').read_bytes()
-         and (out / 'edit_scope.json').read_bytes() == (out_b / 'edit_scope.json').read_bytes()
-         and (out / 'diff_report.json').read_bytes() == (out_b / 'diff_report.json').read_bytes())
-    # --verify replays the whole pipeline and records its verdict
-    out_v = tmp / 'out_r8_verify'
-    rc_v, so_v, se_v = _r8_run(case, out_v, '--verify')
-    res_v = load(out_v / 'result.json') or {}
-    vi = res_v.get('verify') or {}
-    r.ok('r8: --verify replays and records pass (bytes/content/audit/contract) without leftovers',
-         rc_v == 2 and se_v == '' and vi.get('status') == 'pass'
-         and vi.get('pptx_bytes_match') is True and vi.get('pptx_content_sha256_match') is True
-         and vi.get('audit_match') is True and vi.get('contract_match') is True
-         and res_v.get('stage') == 'deliver' and res_v.get('status') == 'partial'
-         and 'pdf_sha256' in vi.get('volatile_keys_ignored', [])
-         and 'verify' in vi.get('volatile_keys_ignored', [])
-         and not list(out_v.parent.glob('p2-verify-*')), vi)
-    # direct unit checks for the verify-failure flip and scope/ghost parsers
-    try:
-        sys.path.insert(0, str(SCRIPTS))
-        import deliver as deliver_mod
-        fake = {'status': 'success', 'stage': 'deliver', 'exceptions': [], 'exception_categories': []}
-        msg = deliver_mod.apply_verify_result(fake, {'status': 'fail', 'mismatches': ['field status differs']})
-        fake2 = {'status': 'success', 'stage': 'deliver', 'exceptions': [], 'exception_categories': []}
-        deliver_mod.apply_verify_result(fake2, {'status': 'pass', 'mismatches': []})
-        r.ok('r8: failed --verify flips status fail + stage verify; pass leaves status intact',
-             fake['status'] == 'fail' and fake['stage'] == 'verify' and bool(msg)
-             and any('verify replay mismatch: field status differs' in e for e in fake['exceptions'])
-             and 'invalid_input' in fake['exception_categories']
-             and fake2['status'] == 'success' and fake2['stage'] == 'deliver', fake)
-        pol = deliver_mod.edit_scope_policy({'authorized_pages': [2, 3], 'allowed_fields': ['title', 'notes']}, {})
-        r.ok('r8: edit_scope accepts common aliases (authorized_pages/allowed_fields/title)',
-             pol == {'pages': [2, 3], 'fields': ['notes', 'text']}, pol)
-        ghost = deliver_mod.ghost_deck_check([
-            {'slide': 1, 'title': 'Results'},
-            {'slide': 2, 'title': 'Catalyst X degrades probe A in 30 min'},
-            {'slide': 3, 'title': 'Catalyst X degrades probe A in 30 min'}])
-        r.ok('r8: ghost_deck_check flags generic/duplicate titles and keeps action titles',
-             ghost['status'] == 'warn'
-             and any(f.get('slide') == 1 and f.get('issue') == 'generic section title' for f in ghost['flags'])
-             and any(f.get('slide') == 3 and f.get('issue') == 'duplicate title' for f in ghost['flags'])
-             and not any(f.get('slide') == 2 for f in ghost['flags']), ghost)
-    except Exception as exc:
-        r.ok('r8: direct verify/scope/ghost helper checks', False, '%s: %s' % (type(exc).__name__, exc))
-    # out-of-scope page request refused before writing the deck
-    ops_scope = json.loads(json.dumps(R8_OPS))
-    ops_scope['edit_scope'] = {'pages': [4]}
-    (case / 'ops.json').write_text(json.dumps(ops_scope, ensure_ascii=False), encoding='utf-8')
-    out_s = tmp / 'out_r8_scope'
-    rc_s, so_s, se_s = _r8_run(case, out_s)
-    res_s = load(out_s / 'result.json') or {}
-    r.ok('r8: out-of-scope page edit refused before writing the deck',
-         rc_s == 2 and se_s == '' and res_s.get('status') == 'partial'
-         and any('edit outside authorized scope: slide 3 not in authorized pages [4]' in e
-                 for e in res_s.get('exceptions', []))
-         and 'invalid_input' in res_s.get('exception_categories', [])
-         and res_s.get('compliance_checks', {}).get('edit_scope', {}).get('status') == 'refused'
-         and not (out_s / 'presentation.pptx').exists()
-         and any('Edit scope refused before writing the deck' in x for x in res_s.get('limitations', [])),
-         res_s.get('exceptions'))
-    ops_fields = json.loads(json.dumps(R8_OPS))
-    ops_fields['edit_scope'] = {'pages': [3], 'fields': ['text']}
-    (case / 'ops.json').write_text(json.dumps(ops_fields, ensure_ascii=False), encoding='utf-8')
-    out_f = tmp / 'out_r8_fields'
-    rc_f, so_f, se_f = _r8_run(case, out_f)
-    res_f = load(out_f / 'result.json') or {}
-    r.ok('r8: out-of-scope field edit (notes when only text allowed) refused before writing',
-         rc_f == 2 and se_f == '' and res_f.get('status') == 'partial'
-         and any('edit op set_notes (field notes) outside authorized scope' in e
-                 for e in res_f.get('exceptions', []))
-         and not (out_f / 'presentation.pptx').exists(), res_f.get('exceptions'))
-    # weak action title -> non-blocking ghost-deck warning
-    ops_ghost = json.loads(json.dumps(R8_OPS))
-    ops_ghost['edits'] = [{'op': 'set_text', 'slide': 3, 'target': {'id': '2', 'placeholder': 'title'},
-                           'old_text': 'Results: degradation kinetics', 'new_text': 'Results'}]
-    (case / 'ops.json').write_text(json.dumps(ops_ghost, ensure_ascii=False), encoding='utf-8')
-    out_g = tmp / 'out_r8_ghost'
-    rc_g, so_g, se_g = _r8_run(case, out_g)
-    res_g = load(out_g / 'result.json') or {}
-    gd_g = res_g.get('compliance_checks', {}).get('ghost_deck', {})
-    r.ok('r8: generic title triggers a non-blocking ghost-deck warning',
-         rc_g == 2 and se_g == '' and res_g.get('exceptions') == [RENDERER_MSG]
-         and gd_g.get('status') == 'warn'
-         and any(f.get('slide') == 3 and f.get('issue') == 'generic section title' for f in gd_g.get('flags', []))
-         and any('Ghost-deck warning: slide 3' in x for x in res_g.get('limitations', []))
-         and res_g.get('blocked_fabrication') is None
-         and res_g.get('compliance_checks', {}).get('diff_report', {}).get('status') == 'pass',
-         (res_g.get('exceptions'), gd_g))
-    # duplicate shape ids fail the OOXML structure check and withhold export
-    case_bad = make_r8_case(tmp / 'case_r8_bad', duplicate_id=True)
-    out_bad = tmp / 'out_r8_bad'
-    rc_b, so_b, se_b = _r8_run(case_bad, out_bad)
-    res_b = load(out_bad / 'result.json') or {}
-    r.ok('r8: duplicate shape id fails structure check and withholds preview/export',
-         rc_b == 2 and se_b == '' and res_b.get('status') == 'partial'
-         and res_b.get('compliance_checks', {}).get('structure', {}).get('status') == 'fail'
-         and any('duplicate shape ids' in i for i in res_b.get('compliance_checks', {}).get('structure', {}).get('issues', []))
-         and any(e.startswith('corrupt_package:') and 'OOXML structure check failed' in e
-                 for e in res_b.get('exceptions', []))
-         and res_b.get('compliance_checks', {}).get('renderer') == 'withheld-structure'
-         and res_b.get('export_artifact') is None and res_b.get('preview_mode') is None
-         and not (out_bad / 'ooxml-preview.pdf').exists()
-         and any('Export withheld: OOXML structure check failed' in x for x in res_b.get('limitations', [])),
-         res_b.get('exceptions'))
-    rc_ok, so_ok, se_ok = run_cli(EDIT, ['validate', str(case / 'artifacts' / 'starting_deck.pptx')])
-    v_ok = load_text(so_ok)
-    r.ok('r8: validate subcommand passes a clean deck',
-         rc_ok == 0 and se_ok == '' and isinstance(v_ok, dict) and v_ok.get('status') == 'pass'
-         and v_ok.get('structure', {}).get('issues') == [], v_ok)
-    rc_bd, so_bd, se_bd = run_cli(EDIT, ['validate', str(case_bad / 'artifacts' / 'starting_deck.pptx')])
-    v_bd = load_text(so_bd)
-    r.ok('r8: validate subcommand rejects duplicate shape ids with exit 2',
-         rc_bd == 2 and se_bd == '' and isinstance(v_bd, dict) and v_bd.get('status') == 'fail'
-         and v_bd.get('structure', {}).get('shape_id_duplicates'), v_bd)
-
-
 def section_hygiene(r, tmp, before):
     # run once WITHOUT -B / PYTHONDONTWRITEBYTECODE to prove the scripts never drop bytecode
     env = {k: v for k, v in os.environ.items() if k != 'PYTHONDONTWRITEBYTECODE'}
@@ -1281,10 +862,6 @@ def main():
             section_render_check(rep, tmp, edit_out)
         else:
             rep.skip('core sections', 'required modules missing: %s' % missing)
-        if any(m in missing for m in ('lxml', 'PIL')):
-            rep.skip('R8 edit-scope/verify section', 'lxml or Pillow missing')
-        else:
-            section_r8(rep, tmp)
         section_hygiene(rep, tmp, before)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

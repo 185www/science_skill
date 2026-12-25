@@ -1,6 +1,6 @@
 ---
 name: multistep-data-analysis
-description: "Dual-mode multi-step scientific data analysis: two-table SQLite key alignment, or a single CSV/TSV/SQLite table through profile, clean, statistics, chart and report, with a per-step steps.jsonl ledger, --resume checkpoints and --verify replay. Use when a task asks for cleaning, group comparison, Welch tests, correlation, OLS or an auditable analysis chain from case.json/task.md to output_contract files and result.json."
+description: "Dual-mode multi-step scientific data analysis: two-table SQLite key alignment, or a single CSV/TSV/SQLite table through profile, clean, statistics, chart and report. Use when a task asks for cleaning, group comparison, Welch tests, correlation, OLS or an auditable analysis chain from case.json/task.md to output_contract files and result.json."
 ---
 
 # Multistep data analysis (two-table SQLite alignment or single-table chain)
@@ -26,61 +26,13 @@ multi-table DB), `--group` (grouping column: mode B table column; mode A
 lookup-table group column, alias of config `lot`), `--value` (value column,
 both modes), `--target` (mode B OLS target), `--config cfg.json`,
 `--task task.md`, `--repeat-policy exclude|average` (mode A, default
-`exclude`), `--resume` (reuse unchanged steps from `.checkpoint.json`),
-`--verify` (replay the whole chain and compare artifact hashes).
+`exclude`).
 
 `python selftest.py` (shipped beside `pipeline.py`) runs the stdlib-only
-regression suite (129 checks) in a temp directory: mode A/B golden
-recomputation, contract/status/exit-code checks, adversarial inputs,
-byte-identical re-runs, process-ledger/resume/verify checks and a
-skill-directory read-only check. It never writes inside the skill directory.
-
-## Process ledger, resume and verify
-
-Each run writes one JSON line per stage to `steps.jsonl` (reset at run start):
-`dispatch`,
-`load_input`, then `align_clean -> summary -> chart -> report` (mode A) or
-`clean -> statistics -> chart -> report` (mode B). A record carries `step`,
-`mode`, `status` (`ok`, `reused`, `failed`, `needs_config`), `cmd` (command
-line, basenames only), `input_sha256`, `inputs[]` / `outputs[]`
-(`path`, `sha256`, `bytes`), `elapsed_sec`, `error`, `reused` and `metrics`.
-Data-transforming stages record `metrics.before` / `metrics.after` with
-`rows`, `cols`, `distinct_rows`, `missing_cells` and, for a keyed table,
-`unique_key` / `null_keys`; `metrics.diagnosis` separates `raw_data_issues`
-(recorded once at load: exact duplicates, repeated keys, lookup conflicts,
-null keys, missing/non-numeric cells) from `step_changed`, `rows_removed`,
-`origin` (`raw_data`, `step_rules`, `none`, `artifact_only`,
-`chart_unavailable`) and an `explanation` of the rule applied. `result.json`
-and `audit.json` carry the same summary as `steps` / `step_ledger`, plus
-`steps_file` and `failed_step` when a stage failed; an early exit still lists
-the completed and failed stages. `report.md` has a "Step ledger" table and a
-"Number provenance" table mapping every reported number to its step, source
-table and row count.
-
-Completed stages store a state snapshot in `.checkpoint.json`. With
-`--resume`, a stage is reused only when the checkpoint `case_id` and
-`script_version` match, the mode matches, its `input_sha256` matches (case
-id, mode, script version, task-text hash, config, contract paths and the
-upstream artifact hash are folded in) and every recorded output still exists
-with the same SHA-256. A changed input hash, changed task/config, edited or
-missing output, or a different script version recomputes that stage and
-everything downstream; downstream stages hash the artifacts they read, so
-they cannot silently keep stale results. `dispatch` is always re-run and is
-not stored for reuse. `run.json` records `resume` and `resume_hits`; a fully
-resumed run reproduces the same core artifacts byte for byte.
-
-`--verify` replays the whole chain into a fresh temporary directory and
-compares SHA-256 values of every contract artifact that was written, the
-input snapshot, SQL file, `pipeline.py`, `result.json` (with `verify` and
-`steps` stripped) and the key fields of `steps.jsonl` (`step`,
-`input_sha256`, `outputs`, `metrics`). It writes `verify.json` and
-`result.verify`; a pass exits 0, a mismatch rewrites `result.json` as
-`status: "failed"`, `stage: "verify"` with the mismatching paths and exits 1
-(never keeps the old success status). When the primary run exited non-zero,
-verify is recorded as `skipped` and the original exit code is preserved.
-A `partial` `result.json` skeleton (contract paths null, `steps: []`) is
-written before analysis starts and replaced at finalize, so an abrupt exit
-still leaves a valid, honest result file.
+regression suite in a temp directory: mode A/B golden recomputation,
+contract/status/exit-code checks, adversarial inputs, byte-identical re-runs
+and a skill-directory read-only check. It never writes inside the skill
+directory.
 
 ## Dependencies
 
@@ -146,11 +98,10 @@ producing meaningless per-row `n=1` groups.
 ## Outputs and contract
 
 Default files under `--out`: `clean.csv`, `summary.csv`, `audit.json`,
-`report.md`, `figure.png`, `pipeline.py` (copied), `run.json`, `steps.jsonl`,
-plus `result.json`; SQLite input also writes `sqlite_queries.sql` and
+`report.md`, `figure.png`, `pipeline.py` (copied), `run.json`, plus
+`result.json`; SQLite input also writes `sqlite_queries.sql` and
 `input_snapshot.sqlite`; CSV/TSV input writes `input_snapshot.<ext>`;
-`needs_config` writes `config_template.json`. `--verify` adds `verify.json`;
-completed stages write `.checkpoint.json` (used by `--resume`). `output_contract` may rename any
+`needs_config` writes `config_template.json`. `output_contract` may rename any
 path (string or `{"type": "path", "value": "evidence/x.csv"}`; subdirectories
 work) using the canonical keys `cleaned/summary/report/chart/audit/code/log` or
 common aliases (`clean`, `clean_table`, `summary_table`, `stats`,
@@ -165,8 +116,7 @@ written; keys mapping to no role are **never silently ignored** (`null` plus
 "complete"}}` or `success_status`. `result.json` carries `case_id`, `status`,
 `limitations`, the seven contract roles (a path is listed **only when that file
 was really written**, otherwise `null`), `script_version`, `inputs` (file +
-sha256), `steps` / `steps_file`, and, when present, `warnings` / `errors` /
-`config_template` / `failed_step` / `verify`. Core
+sha256) and, when present, `warnings` / `errors` / `config_template`. Core
 outputs (`clean.csv`, `summary.csv`, `audit.json`, `report.md`,
 `figure.png`, `result.json`, snapshots, SQL) are byte-identical across re-runs;
 timestamps and elapsed time live only in `run.json`. `report.md` carries a
@@ -190,9 +140,8 @@ appear in outputs.
   group/value columns; a `config_template.json` with real table/column/sample
   values is written.
 - `failed` (exit 1): unreadable/missing/corrupt input, **empty tables** (CSV
-  with no data rows or 0-row SQLite table), bad configured names, a failed
-  re-computation/no-null check, or a `--verify` replay mismatch (`stage:
-  "verify"`, `verify.json` lists the differing paths). An invalid or unreadable `case.json` (or
+  with no data rows or 0-row SQLite table), bad configured names, or a failed
+  re-computation/no-null check. An invalid or unreadable `case.json` (or
   `--config`) degrades to an empty case with the parse error recorded and
   still lands here with a valid `result.json`. Any unexpected internal error
   is caught and also lands here. A valid `result.json` with
@@ -214,8 +163,7 @@ S-01,R1,10.00000000                        R1,3,25.00000000,5.000000000
 
 ```json
 {"case_id": "example", "status": "partial", "chart": null, "cleaned": "clean.csv",
- "summary": "summary.csv", "steps_file": "steps.jsonl",
- "limitations": ["No chart: matplotlib not installed..."]}
+ "summary": "summary.csv", "limitations": ["No chart: matplotlib not installed..."]}
 ```
 
 ## Boundaries
@@ -224,8 +172,4 @@ One SQLite database (two tables for mode A) or one table file per run; 1:1 key
 alignment (repeated measurements are excluded or averaged, never many-to-many);
 descriptive statistics plus Welch/correlation/OLS reports. Not for imputation,
 weighting, mixed/hierarchical models or causal inference - state that instead
-of forcing it. Missing values are never replaced. `steps.jsonl`,
-`.checkpoint.json` and `verify.json` are runtime evidence, not contract roles;
-`--verify` runs the pipeline a second time (roughly double runtime) and needs a
-writable temp directory; `.checkpoint.json` stores full stage snapshots, so
-delete it to force a fresh run or after moving the output directory.
+of forcing it. Missing values are never replaced.

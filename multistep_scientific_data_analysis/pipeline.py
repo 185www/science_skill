@@ -19,31 +19,16 @@ config_template listing real sample values. An unreadable or invalid case.json
 degrades to an empty case with a recorded error, so a valid result.json is
 always written. matplotlib>=3.5 is optional (chart only); without it all
 tables, audits and reports are still written and the status degrades honestly.
-
-Process-level accounting: every stage appends one JSON line to steps.jsonl
-(step id, input files + SHA-256, output files + SHA-256, command, status,
-elapsed seconds, error, and before/after row/column/unique-key/missing counts
-with a raw-data-vs-step diagnosis). `--resume` reuses completed steps whose
-input hash and output hashes still match a checkpoint (.checkpoint.json) and
-recomputes the step plus everything downstream as soon as an input hash
-changes. `--verify` replays the whole chain into a temporary directory and
-compares artifact SHA-256 values, result.json and the key fields of
-steps.jsonl; a mismatch rewrites result.json as status=failed, stage=verify.
-An early partial result.json skeleton is written before analysis starts and is
-replaced at finalize, so even an early exit leaves a valid result file.
 Exit codes: 0 ok/partial, 1 failed, 2 needs_config.
 """
 import sys
 sys.dont_write_bytecode = True
-import argparse, codecs, contextlib, csv, hashlib, io, json, math, os, re, shutil, sqlite3, tempfile, time
+import argparse, codecs, csv, hashlib, json, math, os, re, shutil, sqlite3, time
 from collections import OrderedDict
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
 from pathlib import Path
-VERSION = "3.4.0"
-STEPS_FILE = "steps.jsonl"
-CHECKPOINT_FILE = ".checkpoint.json"
-VERIFY_FILE = "verify.json"
+VERSION = "3.3.0"
 SIG = 10
 TIE_MARGIN = 0.25  # score gap below which candidate columns count as tied (refuse to guess)
 ID_UNIQUE_RATIO = 0.8  # columns with >= 80% unique non-empty values are treated as ID-like
@@ -139,67 +124,6 @@ def scrub_paths(text, roots):
     if rp and rp != "/":
       s = s.replace(rp + os.sep, "").replace(rp, Path(r).name)
   return s
-# process-level accounting helpers
-def sha256_text(text):
-  return hashlib.sha256(str(text).encode("utf-8")).hexdigest()
-def json_stable(obj):
-  """Deterministic JSON text for hashing and equality checks."""
-  return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
-def profile_cells(columns, rows, key_col=None):
-  """Before/after shape metrics for one table: rows, cols, distinct rows,
-  missing cells and - for a named key column - unique non-null keys and null keys."""
-  cols = [str(c) for c in columns]
-  rows = list(rows)
-  missing = 0
-  for r in rows:
-    for v in r:
-      if is_null(v): missing += 1
-  out = OrderedDict([("rows", len(rows)), ("cols", len(cols)),
-    ("distinct_rows", len({tuple("" if is_null(v) else str(v) for v in r) for r in rows})),
-    ("missing_cells", missing)])
-  if key_col is not None and str(key_col) in cols:
-    i = cols.index(str(key_col))
-    out["unique_key"] = len({str(r[i]) for r in rows if not is_null(r[i])})
-    out["null_keys"] = sum(1 for r in rows if is_null(r[i]))
-  return out
-def count_non_numeric(rows, index):
-  return sum(1 for r in rows if index < len(r) and not is_null(r[index]) and to_decimal(r[index])[1] is not None)
-def step_metrics(before, after, raw_issues=None, explanation="", origin=None, extra=None):
-  """Build one step's before/after metrics plus a diagnosis that separates raw
-  data issues (recorded at load) from changes applied by this step's rules."""
-  before, after = OrderedDict(before), OrderedDict(after)
-  removed = before.get("rows", 0) - after.get("rows", 0)
-  changed = json_stable(before) != json_stable(after)
-  diagnosis = OrderedDict([
-    ("step_changed", changed),
-    ("rows_removed", removed),
-    ("rows_added", max(0, -removed)),
-    ("raw_data_issues", raw_issues or {}),
-    ("origin", origin or ("step_rules" if changed else "none")),
-    ("explanation", explanation)])
-  m = OrderedDict([("before", before), ("after", after), ("diagnosis", diagnosis)])
-  if extra:
-    for k, v in extra.items(): m[k] = v
-  return m
-def run_snapshot(run):
-  """JSON-safe snapshot of everything a later stage needs from the run object."""
-  return OrderedDict([
-    ("audit", json.loads(json.dumps(run.audit, ensure_ascii=False, default=str))),
-    ("limitations", list(run.limitations)), ("warnings", list(run.warnings)),
-    ("errors", list(run.errors)), ("checks", list(run.checks)),
-    ("status", run.status), ("chart_ok", run.chart_ok)])
-def restore_snapshot(run, snap):
-  # Mutate the audit dict in place: run_mode_a/b hold a local alias (`audit = run.audit`),
-  # so rebinding run.audit would leave that alias pointing at a stale object after a
-  # partial-resume restore.
-  run.audit.clear()
-  run.audit.update(json.loads(json.dumps(snap.get("audit") or {}, ensure_ascii=False)))
-  run.limitations = list(snap.get("limitations") or [])
-  run.warnings = list(snap.get("warnings") or [])
-  run.errors = list(snap.get("errors") or [])
-  run.checks = list(snap.get("checks") or [])
-  run.status = snap.get("status", "partial")
-  run.chart_ok = bool(snap.get("chart_ok"))
 def write_csv_rows(path, header, rows):
   path = Path(path)
   path.parent.mkdir(parents=True, exist_ok=True)
@@ -854,7 +778,6 @@ class Run(object):
     self.status, self.template, self.chart_ok = "partial", None, False
     self.errors, self.limitations, self.warnings, self.checks, self.events = [], [], [], [], []
     self.audit, self.script = OrderedDict(), script
-    self.ledger, self.provenance, self.mode = None, None, None
     self.roots = [Path(script).resolve().parent, Path(out_dir).resolve()]
     self.started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     self.t0 = time.time()
@@ -900,160 +823,12 @@ def ensure_default_limitation(run):
   """Keep report.md and result.json limitations consistent: the default
   descriptive-statistics caveat is added before the report is rendered."""
   if run.status == "ok" and not run.limitations: run.limitations.append(DEFAULT_LIMITATION)
-class StepLedger(object):
-  """Process-level step ledger + checkpoint store.
-
-  Every stage appends one JSON line to steps.jsonl with step id, input and
-  output SHA-256 values, command, status, elapsed seconds, error and
-  before/after shape metrics. Completed stages also keep a full state snapshot
-  in .checkpoint.json so `--resume` can reuse them when the input hash and the
-  output hashes are unchanged; a changed input hash makes that stage and all
-  downstream stages recompute because each stage hashes the artifacts it reads.
-  """
-  def __init__(self, run, resume, cmd):
-    self.run, self.resume, self.cmd = run, bool(resume), cmd
-    self.mode, self.task_text = None, ""
-    self.path, self.ckpt_path = run.out / STEPS_FILE, run.out / CHECKPOINT_FILE
-    self.records, self.prior, self.ckpt_steps = [], OrderedDict(), OrderedDict()
-    self.resume_hits = 0
-    try: self.path.write_text("", encoding="utf-8")
-    except OSError: pass
-    if self.resume and self.ckpt_path.is_file():
-      try:
-        data = read_json(self.ckpt_path)
-        # A checkpoint from a different case or a different script version is never reused.
-        if isinstance(data, dict) and data.get("case_id") == run.cid and data.get("script_version") == VERSION:
-          for s in data.get("steps", []):
-            if isinstance(s, dict) and s.get("step"):
-              self.prior[str(s["step"])] = s
-              if s.get("state") is not None: self.ckpt_steps[str(s["step"])] = s
-      except Exception:
-        self.prior, self.ckpt_steps = OrderedDict(), OrderedDict()
-  def set_mode(self, mode, task_text=""):
-    self.mode, self.task_text = mode, task_text or ""
-  def hash_inputs(self, pairs):
-    """Stage input hash: explicit upstream values + case/mode/task/config/contract."""
-    parts = ["%s=%s" % (k, v) for k, v in pairs]
-    parts += ["case=" + self.run.cid, "mode=" + str(self.mode), "script=" + VERSION,
-              "task=" + sha256_text(self.task_text),
-              "config=" + json_stable(self.run.cfg),
-              "contract=" + json_stable(self.run.paths)]
-    return sha256_text("|".join(parts))
-  def _write_line(self, rec):
-    try:
-      with open(self.path, "a", encoding="utf-8", newline="\n") as fh:
-        fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
-    except OSError:
-      pass
-  def _write_checkpoint(self):
-    try:
-      keep = [s for s in self.ckpt_steps.values() if s.get("mode") == self.mode]
-      write_json(self.ckpt_path, OrderedDict([("version", 1), ("script_version", VERSION),
-        ("case_id", self.run.cid), ("mode", self.mode), ("steps", keep)]))
-    except OSError:
-      pass
-  def _rec(self, step, status, input_hash, outputs, metrics, error=None, reused=False, elapsed=0.0, inputs=None):
-    return OrderedDict([("step", step), ("mode", self.mode), ("status", status), ("cmd", self.cmd),
-      ("input_sha256", input_hash), ("inputs", inputs or []), ("outputs", outputs or []),
-      ("metrics", metrics or {}), ("error", error), ("elapsed_sec", round(elapsed, 4)), ("reused", bool(reused))])
-  def begin(self, step, input_hash):
-    """Return restored locals when the checkpoint can satisfy this step, else None."""
-    rec = self.prior.get(step) if self.resume else None
-    if not rec or rec.get("state") is None or rec.get("mode") != self.mode: return None
-    if rec.get("input_sha256") != input_hash: return None
-    for o in rec.get("outputs") or []:
-      p = self.run.out / str(o.get("path", ""))
-      if not p.is_file() or sha256_file(p) != o.get("sha256"): return None
-    st = rec["state"]
-    restore_snapshot(self.run, st.get("run") or {})
-    self.resume_hits += 1
-    out_rec = self._rec(step, "reused", input_hash, rec.get("outputs") or [], rec.get("metrics") or {},
-      error=None, reused=True, elapsed=0.0, inputs=rec.get("inputs") or [])
-    self.records.append(out_rec)
-    self._write_line(out_rec)
-    self.run.ev("step %s reused from checkpoint (input hash and outputs unchanged)" % step)
-    return st.get("locals") or {}
-  def end(self, step, input_hash, outputs, locals_state, metrics=None, inputs=None, elapsed=0.0):
-    rec_metrics = metrics or {}
-    snapshot = OrderedDict([("run", run_snapshot(self.run)), ("locals", locals_state or {})])
-    out_rec = self._rec(step, "ok", input_hash, outputs, rec_metrics, elapsed=elapsed, inputs=inputs)
-    self.records.append(out_rec)
-    self._write_line(out_rec)
-    self.ckpt_steps[step] = OrderedDict([("step", step), ("mode", self.mode), ("status", "ok"),
-      ("cmd", self.cmd), ("input_sha256", input_hash), ("inputs", inputs or []),
-      ("outputs", outputs or []), ("metrics", rec_metrics), ("error", None),
-      ("elapsed_sec", round(elapsed, 4)), ("state", snapshot)])
-    self._write_checkpoint()
-  def fail(self, step, input_hash, exc, inputs=None):
-    status = "needs_config" if isinstance(exc, NeedsConfig) else "failed"
-    msg = str(exc) if isinstance(exc, NeedsConfig) else "%s: %s" % (type(exc).__name__, exc)
-    msg = scrub_paths(msg, self.run.roots)
-    rec = self._rec(step, status, input_hash, [], {}, error=msg, elapsed=0.0, inputs=inputs)
-    self.records.append(rec)
-    self._write_line(rec)
-  def has_failure(self):
-    return any(r.get("status") in ("failed", "needs_config") for r in self.records)
-  def summary_records(self):
-    """Deterministic step summary for audit.json / result.json (reused -> ok)."""
-    out = []
-    for r in self.records:
-      st = "ok" if r.get("status") in ("ok", "reused") else r.get("status")
-      out.append(OrderedDict([("step", r["step"]), ("status", st), ("input_sha256", r.get("input_sha256")),
-        ("outputs", r.get("outputs") or []), ("metrics", r.get("metrics") or {}), ("error", r.get("error"))]))
-    return out
-  def detailed_records(self):
-    return [OrderedDict(r) for r in self.records]
-  def report_rows(self):
-    rows = []
-    for r in self.summary_records():
-      m, b, a = r.get("metrics") or {}, (r.get("metrics") or {}).get("before") or {}, (r.get("metrics") or {}).get("after") or {}
-      def fmt_shape(d):
-        if not d: return "-"
-        parts = ["rows=%s" % d.get("rows"), "cols=%s" % d.get("cols")]
-        if "unique_key" in d: parts.append("keys=%s" % d.get("unique_key"))
-        parts.append("missing=%s" % d.get("missing_cells"))
-        return ", ".join(parts)
-      diag = (m.get("diagnosis") or {})
-      outs = ", ".join("%s(%s)" % (o.get("path"), str(o.get("sha256", ""))[:10]) for o in (r.get("outputs") or [])) or "-"
-      rows.append([r["step"], r["status"], fmt_shape(b), fmt_shape(a), diag.get("origin", "-"),
-        str(r.get("input_sha256") or "")[:10], outs])
-    return rows
-def step_outputs(run, rels, optional=()):
-  """Record real output files with bytes + sha256; optional paths are dropped
-  when the file was not written (e.g. a chart that degraded honestly)."""
-  out = []
-  for rel in rels:
-    p = run.out / rel
-    if p.is_file():
-      out.append(OrderedDict([("path", rel), ("sha256", sha256_file(p)), ("bytes", p.stat().st_size)]))
-    elif rel not in optional:
-      out.append(OrderedDict([("path", rel), ("sha256", None), ("bytes", None), ("missing", True)]))
-  return out
-def write_partial_skeleton(run):
-  """Early partial result.json written before analysis starts; finalize always
-  replaces it. Guarantees a valid, honest result file even after an abrupt exit."""
-  result = OrderedDict()
-  result["case_id"] = run.cid
-  result["status"] = run.words.get("partial", "partial")
-  result["limitations"] = ["Early partial skeleton written before analysis finished; replaced at finalize. Nothing is faked."]
-  for k in CONTRACT_KEYS: result[k] = None
-  for raw in run.raw_contract: result[raw] = None
-  for k in run.unmapped_contract: result[k] = None
-  result["script_version"] = VERSION
-  result["inputs"] = {}
-  result["steps"] = []
-  result["steps_file"] = STEPS_FILE
-  write_json(run.out / "result.json", result)
 def finalize(run):
   ensure_default_limitation(run)
   if not run.limitations: run.limitations.append("No further limitations recorded.")
-  step_summary = run.ledger.summary_records() if run.ledger is not None else []
-  failed_steps = [s["step"] for s in step_summary if s.get("status") in ("failed", "needs_config")]
   run.audit["status"], run.audit["checks"] = run.status, run.checks
   run.audit["limitations"], run.audit["errors"] = list(run.limitations), list(run.errors)
   if run.warnings: run.audit["warnings"] = list(run.warnings)
-  run.audit["step_ledger"] = step_summary
-  run.audit["provenance"] = list(run.provenance or [])
   write_json(run.out / run.paths["audit"], run.audit)
   if run.template is not None: write_json(run.out / "config_template.json", run.template)
   result = OrderedDict()
@@ -1078,9 +853,6 @@ def finalize(run):
     log["matplotlib"] = matplotlib.__version__
   log["events"], log["errors"] = list(run.events), list(run.errors)
   log["outputs"] = {k: (os.path.getsize(run.out / v) if (run.out / v).is_file() else None) for k, v in run.paths.items()}
-  log["steps"] = run.ledger.detailed_records() if run.ledger is not None else []
-  log["resume"] = bool(run.ledger.resume) if run.ledger is not None else False
-  log["resume_hits"] = run.ledger.resume_hits if run.ledger is not None else 0
   write_json(run.out / run.paths["log"], log)
   result["log"] = run.paths["log"]
   for raw, canon in run.raw_contract.items():  # mirror raw contract key names at top level
@@ -1090,9 +862,6 @@ def finalize(run):
   if run.template is not None: result["config_template"] = "config_template.json"
   result["script_version"] = VERSION
   result["inputs"] = run.audit.get("input") or {}
-  result["steps"] = step_summary
-  if run.ledger is not None: result["steps_file"] = STEPS_FILE
-  if failed_steps: result["failed_step"] = failed_steps[-1]
   write_json(run.out / "result.json", result)
   return result
 def write_sql_file(run, statements):
@@ -1185,434 +954,226 @@ def place_summary_row(s_schema, s):
   vals[idx["group"]], vals[idx["n"]] = s["group"], s["n"]
   vals[idx["mean"]], vals[idx["sd"]] = s["mean_str"], s["sd_str"]
   return vals
-def provenance_rows_a(run, summary_rows, schema, factor_str, clean_rows, joined, target_unit):
-  """Trace every reported summary number back to its step, table and row count."""
-  prov = []
-  prov.append(OrderedDict([("number", "unit_factor"), ("value", str(factor_str)), ("step", "align_clean"),
-    ("source", "%s.%s -> %s" % (schema["main_table"], schema["value"], target_unit or "source unit")), ("rows", joined),
-    ("note", "converted = raw * factor")]))
-  prov.append(OrderedDict([("number", "rows_clean"), ("value", str(clean_rows)), ("step", "align_clean"),
-    ("source", "clean.csv"), ("rows", clean_rows), ("note", "joined rows minus excluded/missing/non-numeric keys")]))
-  for s in summary_rows:
-    if s.get("mean_str"):
-      prov.append(OrderedDict([("number", "mean(%s)" % s["group"]), ("value", s["mean_str"]), ("step", "summary"),
-        ("source", "summary.csv <- clean.csv"), ("column", schema["value"]), ("rows", s["n"])]))
-    if s.get("sd_str"):
-      prov.append(OrderedDict([("number", "sd(%s)" % s["group"]), ("value", s["sd_str"]), ("step", "summary"),
-        ("source", "summary.csv <- clean.csv"), ("column", schema["value"]), ("rows", s["n"])]))
-  return prov
-def provenance_rows_b(run, summary_rows, audit, value_col, group_col, target_col, records_count):
-  """Trace mode B summary/test numbers back to the statistics step and clean.csv."""
-  prov = []
-  prov.append(OrderedDict([("number", "rows_clean"), ("value", str(records_count)), ("step", "clean"),
-    ("source", "clean.csv"), ("rows", records_count), ("note", "rows after exact-duplicate removal; nothing imputed")]))
-  for row in summary_rows:
-    lab, n = row[0], row[1]
-    for j, key in ((2, "mean"), (3, "sd"), (4, "median"), (5, "min"), (6, "max"), (7, "iqr")):
-      if j < len(row) and row[j] != "":
-        prov.append(OrderedDict([("number", "%s(%s)" % (key, lab)), ("value", row[j]), ("step", "statistics"),
-          ("source", "summary.csv <- clean.csv"), ("column", value_col if group_col else lab), ("rows", n)]))
-  w = audit.get("welch")
-  if w and w.get("p") is not None:
-    key = "t" if "t" in w else "F"
-    prov.append(OrderedDict([("number", "welch.%s" % key), ("value", "%.6g" % w[key]), ("step", "statistics"),
-      ("source", "clean.csv (%s by %s)" % (value_col, group_col or "-")), ("rows", sum(int(r[1]) for r in summary_rows if str(r[1]).isdigit()))]))
-    prov.append(OrderedDict([("number", "welch.p"), ("value", "%.6g" % w["p"]), ("step", "statistics"),
-      ("source", "clean.csv (%s by %s)" % (value_col, group_col or "-")), ("rows", sum(int(r[1]) for r in summary_rows if str(r[1]).isdigit()))]))
-  corr = audit.get("correlation")
-  if corr:
-    cols = corr.get("columns") or []
-    for i in range(len(cols)):
-      for j in range(i + 1, len(cols)):
-        rv, nv = corr["r"][i][j], corr["n"][i][j]
-        if rv is not None:
-          prov.append(OrderedDict([("number", "pearson(%s,%s)" % (cols[i], cols[j])), ("value", "%.6f" % rv),
-            ("step", "statistics"), ("source", "clean.csv pairwise complete"), ("rows", nv)]))
-  reg = audit.get("regression")
-  if reg and not reg.get("singular"):
-    for t in reg.get("terms") or []:
-      prov.append(OrderedDict([("number", "ols.%s.coef" % t["term"]), ("value", "%.8g" % t["coef"]),
-        ("step", "statistics"), ("source", "OLS on %s" % target_col), ("rows", reg.get("n"))]))
-  return prov
-def provenance_table(prov):
-  rows = [[p.get("number"), p.get("value"), p.get("step"), p.get("source") or p.get("table") or "-", p.get("rows", "-")] for p in prov]
-  return md_table(["reported number", "value", "step", "source table / calculation", "rows"], rows)
 def run_mode_a(run, db_path, task_text):
  cfg, audit, out = run.cfg, run.audit, run.out
- ledger = run.ledger
  audit["mode"] = "two_table_alignment"
- ledger.set_mode("two_table_alignment", task_text)
  if not os.path.isfile(db_path):
   raise PipelineError("SQLite database not found: %s" % db_path)
+ snap = out / "input_snapshot.sqlite"
+ if Path(db_path).resolve() != snap.resolve():
+  shutil.copyfile(db_path, snap)
+ audit["input"] = {"file": Path(db_path).name, "sha256": sha256_file(db_path), "kind": "sqlite"}
+ run.ev("opened SQLite read-only: %s" % Path(db_path).name)
  con = sqlite3.connect("file:%s?mode=ro" % Path(db_path).resolve().as_posix(), uri=True)
  try:
-  in_sha = sha256_file(db_path)
-  # ---- stage 1: load_input (snapshot, schema resolution, raw-data issue scan) ----
-  h_load = ledger.hash_inputs([("input", in_sha), ("stage", "load_input")])
-  st = ledger.begin("load_input", h_load)
-  if st is not None:
-   schema, info = st["schema"], st["info"]
-   policy, sqls_raw, main_conf, look_conf = st["policy"], st["sqls_raw"], st["main_conf"], st["look_conf"]
-  else:
-   t_step = time.time()
-   try:
-    snap = out / "input_snapshot.sqlite"
-    if Path(db_path).resolve() != snap.resolve(): shutil.copyfile(db_path, snap)
-    audit["input"] = {"file": Path(db_path).name, "sha256": in_sha, "kind": "sqlite"}
-    run.ev("opened SQLite read-only: %s" % Path(db_path).name)
-    schema = detect_two_table(con, cfg, task_text)
-    info = schema.pop("info")
-    main_t, look_t = schema["main_table"], schema["lookup_table"]
-    for t in (main_t, look_t):
-     if info[t]["rows"] == 0:
+  schema = detect_two_table(con, cfg, task_text)
+  info = schema.pop("info")
+  main_t, look_t = schema["main_table"], schema["lookup_table"]
+  for t in (main_t, look_t):
+    if info[t]["rows"] == 0:
       raise PipelineError("table %s is empty (0 rows); empty tables are a hard failure (exit 1)" % t)
-    key_col, look_key = schema["key"], schema["lookup_key"]
-    value_col, lot_col = schema["value"], schema["lot"]
-    audit["tables"] = OrderedDict((t, {"columns": info[t]["columns"], "rows": info[t]["rows"]}) for t in info)
-    audit["schema"] = {k: schema[k] for k in ("main_table", "lookup_table", "key", "lookup_key", "value", "lot", "resolution", "confidence", "explicit_group", "explicit_value")}
-    run.ev("schema resolved via %s" % schema["resolution"])
-    policy = str(cfg.get("repeat_policy") or "exclude").strip().lower()
-    if policy not in ("exclude", "average"): policy = "exclude"
-    audit["repeat_policy"] = {"policy": policy}
-    main_dup = duplicate_groups(con, main_t, key_col)
-    look_dup = duplicate_groups(con, look_t, look_key, lot_col)
-    main_repeats = [dict(r, kind="measurement_repeat") for r in main_dup["conflicts"]]
-    look_conflicts = [dict(r, kind="lookup_key_conflict") for r in look_dup["conflicts"]]
-    main_conf = [r["key"] for r in main_repeats] if policy == "exclude" else []
-    look_conf = [c["key"] for c in look_conflicts]
-    sqls = OrderedDict()
-    for label, t in (("main", main_t), ("lookup", look_t)):
-     sqls["%s_raw_count" % label] = "SELECT COUNT(*) FROM %s" % quote_ident(t)
-     sqls["%s_unique_count" % label] = "SELECT COUNT(*) FROM (SELECT DISTINCT * FROM %s)" % quote_ident(t)
-     audit["%s_raw" % t] = con.execute(sqls["%s_raw_count" % label]).fetchone()[0]
-     audit["%s_unique" % t] = con.execute(sqls["%s_unique_count" % label]).fetchone()[0]
-    audit["duplicates"] = {"main": main_dup["dups"], "lookup": look_dup["dups"]}
-    audit["key_checks"] = {"main": {"key": key_col, "null_keys": main_dup["null_keys"], "measurement_repeats": main_repeats},
-               "lookup": {"key": look_key, "null_keys": look_dup["null_keys"], "lookup_key_conflicts": look_conflicts}}
-    if policy == "exclude" and main_conf:
-     run.limitations.append("Main-table keys with repeated measurements excluded from the strict 1:1 join (repeat_policy=exclude): %r" % main_conf)
-    if policy == "average" and main_repeats:
-     run.limitations.append("%d main-table key(s) with repeated measurements are aggregated to per-key means (repeat_policy=average)." % len(main_repeats))
-    if look_conf:
-     run.limitations.append("Lookup keys mapping to several groups excluded from the join: %r" % look_conf)
-    if policy == "exclude" and main_repeats:
-     repeat_rows = sum(r["distinct_rows"] for r in main_repeats)
-     total_unique = audit["%s_unique" % main_t]
-     excluded_ratio = (repeat_rows / total_unique) if total_unique else 1.0
-     audit["repeat_policy"].update({"excluded_repeat_rows": repeat_rows, "excluded_ratio": round(excluded_ratio, 4)})
-     if excluded_ratio > 0.3:
+  key_col, look_key = schema["key"], schema["lookup_key"]
+  value_col, lot_col = schema["value"], schema["lot"]
+  audit["tables"] = OrderedDict((t, {"columns": info[t]["columns"], "rows": info[t]["rows"]}) for t in info)
+  audit["schema"] = {k: schema[k] for k in ("main_table", "lookup_table", "key", "lookup_key", "value", "lot", "resolution", "confidence", "explicit_group", "explicit_value")}
+  run.ev("schema resolved via %s" % schema["resolution"])
+  policy = str(cfg.get("repeat_policy") or "exclude").strip().lower()
+  if policy not in ("exclude", "average"): policy = "exclude"
+  audit["repeat_policy"] = {"policy": policy}
+  main_dup = duplicate_groups(con, main_t, key_col)
+  look_dup = duplicate_groups(con, look_t, look_key, lot_col)
+  main_repeats = [dict(r, kind="measurement_repeat") for r in main_dup["conflicts"]]
+  look_conflicts = [dict(r, kind="lookup_key_conflict") for r in look_dup["conflicts"]]
+  main_conf = [r["key"] for r in main_repeats] if policy == "exclude" else []
+  look_conf = [c["key"] for c in look_conflicts]
+  sqls = OrderedDict()
+  for label, t in (("main", main_t), ("lookup", look_t)):
+   sqls["%s_raw_count" % label] = "SELECT COUNT(*) FROM %s" % quote_ident(t)
+   sqls["%s_unique_count" % label] = "SELECT COUNT(*) FROM (SELECT DISTINCT * FROM %s)" % quote_ident(t)
+   audit["%s_raw" % t] = con.execute(sqls["%s_raw_count" % label]).fetchone()[0]
+   audit["%s_unique" % t] = con.execute(sqls["%s_unique_count" % label]).fetchone()[0]
+  audit["duplicates"] = {"main": main_dup["dups"], "lookup": look_dup["dups"]}
+  audit["key_checks"] = {"main": {"key": key_col, "null_keys": main_dup["null_keys"], "measurement_repeats": main_repeats},
+             "lookup": {"key": look_key, "null_keys": look_dup["null_keys"], "lookup_key_conflicts": look_conflicts}}
+  if policy == "exclude" and main_conf:
+    run.limitations.append("Main-table keys with repeated measurements excluded from the strict 1:1 join (repeat_policy=exclude): %r" % main_conf)
+  if policy == "average" and main_repeats:
+    run.limitations.append("%d main-table key(s) with repeated measurements are aggregated to per-key means (repeat_policy=average)." % len(main_repeats))
+  if look_conf:
+    run.limitations.append("Lookup keys mapping to several groups excluded from the join: %r" % look_conf)
+  if policy == "exclude" and main_repeats:
+    repeat_rows = sum(r["distinct_rows"] for r in main_repeats)
+    total_unique = audit["%s_unique" % main_t]
+    excluded_ratio = (repeat_rows / total_unique) if total_unique else 1.0
+    audit["repeat_policy"].update({"excluded_repeat_rows": repeat_rows, "excluded_ratio": round(excluded_ratio, 4)})
+    if excluded_ratio > 0.3:
       run.limitations.append("%.1f%% of distinct main-table rows are excluded because their keys carry repeated measurements "
         "(excluded_ratio=%.3f); re-run with --repeat-policy average to aggregate repeated measurements per key."
         % (100.0 * excluded_ratio, excluded_ratio))
-    for t, dup in ((main_t, main_dup), (look_t, look_dup)):
-     if dup["dups"]:
-      run.limitations.append("%d exact duplicate group(s) removed from %s (rowids recorded)." % (len(dup["dups"]), t))
-    run.ev("dedup and key uniqueness checked")
-    def _rows_of(t):
-     cols = info[t]["columns"]
-     vals = info[t]["values"]
-     return cols, ([tuple(vals[c][i] for c in cols) for i in range(info[t]["rows"])] if cols else [])
-    m_cols, m_rows = _rows_of(main_t)
-    l_cols, l_rows = _rows_of(look_t)
-    m_prof = profile_cells(m_cols, m_rows, key_col)
-    l_prof = profile_cells(l_cols, l_rows, look_key)
-    vi = m_cols.index(value_col) if value_col in m_cols else None
-    raw_issues = OrderedDict([
-      ("main_exact_duplicate_groups", len(main_dup["dups"])),
-      ("lookup_exact_duplicate_groups", len(look_dup["dups"])),
-      ("main_repeated_measurement_keys", len(main_repeats)),
-      ("lookup_key_conflicts", len(look_conflicts)),
-      ("main_null_keys", main_dup["null_keys"]),
-      ("lookup_null_keys", look_dup["null_keys"]),
-      ("missing_value_cells", sum(1 for r in m_rows if vi is not None and is_null(r[vi]))),
-      ("non_numeric_value_cells", count_non_numeric(m_rows, vi) if vi is not None else 0)])
-    dm = step_metrics(m_prof, m_prof, raw_issues=raw_issues,
-      origin=("raw_data" if any(raw_issues.values()) else "none"),
-      explanation="read-only load: raw tables profiled; raw-data issues (duplicates, repeated keys, null keys, missing/non-numeric values) are recorded here before any step rule runs",
-      extra={"main_table": main_t, "lookup_table": OrderedDict([("table", look_t), ("profile", l_prof)])})
-    locals_state = {"schema": schema, "info": info, "policy": policy, "sqls_raw": sqls,
-      "main_conf": main_conf, "look_conf": look_conf}
-    ledger.end("load_input", h_load, step_outputs(run, ["input_snapshot.sqlite"]), locals_state, metrics=dm,
-      inputs=[{"path": Path(db_path).name, "sha256": in_sha}], elapsed=time.time() - t_step)
-    sqls_raw = sqls
-   except Exception as exc:
-    ledger.fail("load_input", h_load, exc); raise
-  main_t, look_t = schema["main_table"], schema["lookup_table"]
-  key_col, look_key = schema["key"], schema["lookup_key"]
-  value_col, lot_col = schema["value"], schema["lot"]
-  # ---- stage 2: align_clean (join, exclusions, unit conversion, clean.csv, SQL) ----
-  snap_rel, clean_rel = "input_snapshot.sqlite", run.paths["cleaned"]
-  h_align = ledger.hash_inputs([("snapshot", sha256_file(out / snap_rel)), ("stage", "align_clean")])
-  st = ledger.begin("align_clean", h_align)
-  if st is not None:
-   clean_labels, clean_recs, all_groups = st["clean_labels"], st["clean_recs"], st["all_groups"]
-   source_unit, target_unit, factor_str = st["source_unit"], st["target_unit"], st["factor_str"]
-   for r in clean_recs: r["value_dec"] = Decimal(r["value_str"])
-  else:
-   t_step = time.time()
-   try:
-    sqls = OrderedDict(sqls_raw)
-    cond_m = ["m.%s IS NOT NULL" % quote_ident(key_col)] + ["m.%s <> %s" % (quote_ident(key_col), sql_literal(k)) for k in main_conf]
-    cond_r = ["r.%s IS NOT NULL" % quote_ident(look_key)] + ["r.%s <> %s" % (quote_ident(look_key), sql_literal(k)) for k in look_conf]
-    join_sql = ("WITH main_unique AS (SELECT DISTINCT * FROM %s), lookup_unique AS (SELECT DISTINCT %s, %s FROM %s) "
-          "SELECT m.%s AS key_value, r.%s AS group_value, m.%s AS raw_value FROM main_unique AS m "
-          "INNER JOIN lookup_unique AS r ON m.%s = r.%s WHERE %s AND %s ORDER BY r.%s, m.%s"
-          % (quote_ident(main_t), quote_ident(look_key), quote_ident(lot_col), quote_ident(look_t), quote_ident(key_col), quote_ident(lot_col), quote_ident(value_col),
-           quote_ident(key_col), quote_ident(look_key), " AND ".join(cond_m), " AND ".join(cond_r), quote_ident(lot_col), quote_ident(key_col)))
-    sqls["join"] = join_sql
-    write_sql_file(run, sqls)
-    audit["sql"], audit["sql_statements"] = join_sql, sqls
-    joined = con.execute(join_sql).fetchall()
-    audit["joined"] = len(joined)
-    main_keys = {str(r[0]) for r in con.execute("SELECT DISTINCT %s FROM %s WHERE %s IS NOT NULL"
-          % (quote_ident(key_col), quote_ident(main_t), quote_ident(key_col)))}
-    look_keys = {str(r[0]) for r in con.execute("SELECT DISTINCT %s FROM %s WHERE %s IS NOT NULL"
-           % (quote_ident(look_key), quote_ident(look_t), quote_ident(look_key)))}
-    unmatched_m, unmatched_l = sorted(main_keys - look_keys), sorted(look_keys - main_keys)
-    audit["unmatched"] = {"main_keys_without_group": unmatched_m, "lookup_keys_without_measurement": unmatched_l}
-    for msg, keys in (("Main-table keys with no lookup group (inner join): %r", unmatched_m), ("Lookup keys with no measurement (not joined): %r", unmatched_l)):
-     if keys:
-      run.limitations.append(msg % keys)
-    run.ev("inner join executed: %d row(s)" % len(joined))
-    source_unit = cfg.get("source_unit") or schema.get("source_unit") or infer_unit_from_column(value_col) or ""
-    target_unit = infer_target_unit(task_text, cfg)
-    factor, note = compute_conversion(source_unit, target_unit, cfg)
-    if factor is None:
-     raise NeedsConfig("unit conversion refused: %s" % note, dict(config_template(info, main_t, look_t),
+  for t, dup in ((main_t, main_dup), (look_t, look_dup)):
+   if dup["dups"]:
+    run.limitations.append("%d exact duplicate group(s) removed from %s (rowids recorded)." % (len(dup["dups"]), t))
+  run.ev("dedup and key uniqueness checked")
+  cond_m = ["m.%s IS NOT NULL" % quote_ident(key_col)] + ["m.%s <> %s" % (quote_ident(key_col), sql_literal(k)) for k in main_conf]
+  cond_r = ["r.%s IS NOT NULL" % quote_ident(look_key)] + ["r.%s <> %s" % (quote_ident(look_key), sql_literal(k)) for k in look_conf]
+  join_sql = ("WITH main_unique AS (SELECT DISTINCT * FROM %s), lookup_unique AS (SELECT DISTINCT %s, %s FROM %s) "
+        "SELECT m.%s AS key_value, r.%s AS group_value, m.%s AS raw_value FROM main_unique AS m "
+        "INNER JOIN lookup_unique AS r ON m.%s = r.%s WHERE %s AND %s ORDER BY r.%s, m.%s"
+        % (quote_ident(main_t), quote_ident(look_key), quote_ident(lot_col), quote_ident(look_t), quote_ident(key_col), quote_ident(lot_col), quote_ident(value_col),
+         quote_ident(key_col), quote_ident(look_key), " AND ".join(cond_m), " AND ".join(cond_r), quote_ident(lot_col), quote_ident(key_col)))
+  sqls["join"] = join_sql
+  write_sql_file(run, sqls)
+  audit["sql"], audit["sql_statements"] = join_sql, sqls
+  joined = con.execute(join_sql).fetchall()
+  audit["joined"] = len(joined)
+  main_keys = {str(r[0]) for r in con.execute("SELECT DISTINCT %s FROM %s WHERE %s IS NOT NULL"
+        % (quote_ident(key_col), quote_ident(main_t), quote_ident(key_col)))}
+  look_keys = {str(r[0]) for r in con.execute("SELECT DISTINCT %s FROM %s WHERE %s IS NOT NULL"
+         % (quote_ident(look_key), quote_ident(look_t), quote_ident(look_key)))}
+  unmatched_m, unmatched_l = sorted(main_keys - look_keys), sorted(look_keys - main_keys)
+  audit["unmatched"] = {"main_keys_without_group": unmatched_m, "lookup_keys_without_measurement": unmatched_l}
+  for msg, keys in (("Main-table keys with no lookup group (inner join): %r", unmatched_m), ("Lookup keys with no measurement (not joined): %r", unmatched_l)):
+   if keys:
+    run.limitations.append(msg % keys)
+  run.ev("inner join executed: %d row(s)" % len(joined))
+  source_unit = cfg.get("source_unit") or schema.get("source_unit") or infer_unit_from_column(value_col) or ""
+  target_unit = infer_target_unit(task_text, cfg)
+  factor, note = compute_conversion(source_unit, target_unit, cfg)
+  if factor is None:
+   raise NeedsConfig("unit conversion refused: %s" % note, dict(config_template(info, main_t, look_t),
           source_unit=source_unit or None, target_unit=target_unit or None, value=value_col, lot=lot_col, main_table=main_t, lookup_table=look_t))
-    factor_str = format(factor, "f")
-    audit["unit_conversion"] = {"source_unit": source_unit, "target_unit": target_unit,
-      "factor": float(factor), "factor_exact": format(factor, "f"), "note": note, "formula": "converted = raw * %s" % format(factor, "f")}
-    if source_unit and target_unit and source_unit != target_unit:
-     run.limitations.append("Values converted %s -> %s (exact Decimal factor %s)." % (source_unit, target_unit, format(factor, "f")))
-    if not source_unit:
-     run.limitations.append("Source unit not annotated; values kept as-is in %r." % value_col)
-    if not target_unit:
-     target_unit = source_unit or str(value_col)
-    run.ev("unit conversion resolved (%s -> %s)" % (source_unit or "?", target_unit))
-    missing_recs, type_errs, clean_recs = [], [], []
-    if policy == "average":
-     per_key = OrderedDict()
-     for k, g, raw in joined:
+  audit["unit_conversion"] = {"source_unit": source_unit, "target_unit": target_unit,
+    "factor": float(factor), "factor_exact": format(factor, "f"), "note": note, "formula": "converted = raw * %s" % format(factor, "f")}
+  if source_unit and target_unit and source_unit != target_unit:
+   run.limitations.append("Values converted %s -> %s (exact Decimal factor %s)." % (source_unit, target_unit, format(factor, "f")))
+  if not source_unit:
+   run.limitations.append("Source unit not annotated; values kept as-is in %r." % value_col)
+  if not target_unit:
+   target_unit = source_unit or str(value_col)
+  run.ev("unit conversion resolved (%s -> %s)" % (source_unit or "?", target_unit))
+  missing_recs, type_errs, clean_recs = [], [], []
+  if policy == "average":
+    per_key = OrderedDict()
+    for k, g, raw in joined:
       rec = per_key.setdefault(None if k is None else str(k), {"group": None if g is None else str(g), "vals": [], "errs": []})
       d, err = to_decimal(raw)
       if err == "missing": rec["errs"].append((None, "missing"))
       elif err is not None: rec["errs"].append((repr(raw), err))
       else: rec["vals"].append(d)
-     repeats_aggregated = []
-     for k, rec in per_key.items():
+    repeats_aggregated = []
+    for k, rec in per_key.items():
       for raw_repr, err in rec["errs"]:
-       if err == "missing": missing_recs.append({"key": k, "group": rec["group"], "raw": None})
-       else: type_errs.append({"key": k, "group": rec["group"], "raw": raw_repr, "error": err})
+        if err == "missing": missing_recs.append({"key": k, "group": rec["group"], "raw": None})
+        else: type_errs.append({"key": k, "group": rec["group"], "raw": raw_repr, "error": err})
       if not rec["vals"]: continue
       convs = [d * factor for d in rec["vals"]]
       mean_dec = sum(convs, Decimal(0)) / len(convs)
       mean_str = fmt_sig(mean_dec)
       clean_recs.append({"key": k, "group": rec["group"], "value_str": mean_str, "value_dec": Decimal(mean_str)})
       if len(convs) >= 2:
-       fm = float(mean_dec)
-       repeats_aggregated.append({"key": k, "group": rec["group"], "measurements": len(convs),
-         "within_key_sd": math.sqrt(sum((float(c) - fm) ** 2 for c in convs) / (len(convs) - 1))})
-     if repeats_aggregated:
+        fm = float(mean_dec)
+        repeats_aggregated.append({"key": k, "group": rec["group"], "measurements": len(convs),
+          "within_key_sd": math.sqrt(sum((float(c) - fm) ** 2 for c in convs) / (len(convs) - 1))})
+    if repeats_aggregated:
       audit["repeat_policy"]["aggregated_repeats"] = repeats_aggregated
       run.limitations.append("summary n counts aggregated keys, not raw measurements (%d key(s) averaged, within-key SD recorded)." % len(repeats_aggregated))
+  else:
+   for k, g, raw in joined:
+    d, err = to_decimal(raw)
+    if err == "missing":
+     missing_recs.append({"key": None if k is None else str(k), "group": None if g is None else str(g), "raw": None})
+    elif err is not None:
+     type_errs.append({"key": str(k), "group": None if g is None else str(g), "raw": repr(raw), "error": err})
     else:
-     for k, g, raw in joined:
-      d, err = to_decimal(raw)
-      if err == "missing":
-       missing_recs.append({"key": None if k is None else str(k), "group": None if g is None else str(g), "raw": None})
-      elif err is not None:
-       type_errs.append({"key": str(k), "group": None if g is None else str(g), "raw": repr(raw), "error": err})
-      else:
-       conv = fmt_sig(d * factor)
-       clean_recs.append({"key": str(k), "group": None if g is None else str(g), "value_str": conv, "value_dec": Decimal(conv)})
-    audit["missing"], audit["missing_records"], audit["type_errors"] = len(missing_recs), missing_recs, type_errs
-    for msg, n in (("%d joined row(s) with missing value excluded (no imputation).", len(missing_recs)),
-           ("%d joined row(s) with non-numeric value excluded.", len(type_errs))):
-     if n:
-      run.limitations.append(msg % n)
-    clean_labels = resolve_clean_labels(task_text, cfg, key_col, lot_col, target_unit, value_col)
-    clean_recs.sort(key=lambda r: (natural_key(r["group"]), natural_key(r["key"])))
-    clean_path = out / run.paths["cleaned"]
-    clean_rows_out = [[r["key"], r["group"], r["value_str"]] for r in clean_recs]
-    write_csv_rows(clean_path, clean_labels, clean_rows_out)
-    audit["clean_columns"], audit["clean_rows"] = clean_labels, len(clean_recs)
-    run.check("clean_csv_written_nonempty", len(clean_recs) > 0)
-    bad = [row for row in csv.reader(read_text(clean_path).splitlines()) if row != clean_labels
-       and (len(row) != 3 or any(c.strip() == "" for c in row) or to_decimal(row[2])[1])]
-    run.check("clean_csv_no_null_or_nonnumeric_cells", not bad)
-    if bad:
-     run.status = "failed"
-     run.limitations.append("clean.csv failed the post-write no-null verification; status forced to failed.")
-    groups = OrderedDict()
-    for r in clean_recs:
-     groups.setdefault(r["group"], []).append(r["value_dec"])
-    all_groups = sorted(set(groups) | {str(g) for _, g, _ in joined if g is not None}, key=natural_key)
-    j_prof = profile_cells(["key", "group", "raw_value"], [list(r) for r in joined], "key")
-    j_prof["non_numeric_values"] = count_non_numeric(joined, 2)
-    c_prof = profile_cells(clean_labels, clean_rows_out, clean_labels[0])
-    raw_issues = OrderedDict([
-      ("joined_rows", len(joined)),
-      ("missing_values_after_join", len(missing_recs)),
-      ("non_numeric_values_after_join", len(type_errs)),
-      ("repeated_measurement_keys_excluded", len(main_conf) if policy == "exclude" else 0),
-      ("lookup_key_conflicts_excluded", len(look_conf)),
-      ("unmatched_main_keys", len(unmatched_m)),
-      ("unmatched_lookup_keys", len(unmatched_l)),
-      ("exact_duplicates_removed_by_DISTINCT", max(0, (audit["%s_raw" % main_t] - audit["%s_unique" % main_t]) + (audit["%s_raw" % look_t] - audit["%s_unique" % look_t])))])
-    expl = ("inner 1:1 join, unit factor %s; %d joined row(s) -> %d clean row(s) (missing=%d, non-numeric=%d, repeated keys excluded=%d, lookup conflicts=%d; exact duplicates collapsed by SELECT DISTINCT)"
-      % (format(factor, "f"), len(joined), len(clean_recs), len(missing_recs), len(type_errs),
-         len(main_conf) if policy == "exclude" else 0, len(look_conf)))
-    dm = step_metrics(j_prof, c_prof, raw_issues=raw_issues,
-      origin="step_rules" if len(joined) != len(clean_recs) else "none", explanation=expl,
-      extra={"joined_rows": len(joined), "excluded_repeat_keys": list(main_conf), "excluded_lookup_conflicts": list(look_conf)})
-    locals_state = OrderedDict([
-      ("clean_labels", clean_labels),
-      ("clean_recs", [{"key": r["key"], "group": r["group"], "value_str": r["value_str"]} for r in clean_recs]),
-      ("all_groups", list(all_groups)), ("source_unit", source_unit), ("target_unit", target_unit),
-      ("factor_str", format(factor, "f"))])
-    ledger.end("align_clean", h_align, step_outputs(run, [clean_rel, "sqlite_queries.sql"]), locals_state, metrics=dm,
-      inputs=[{"path": snap_rel, "sha256": sha256_file(out / snap_rel)}], elapsed=time.time() - t_step)
-   except Exception as exc:
-    ledger.fail("align_clean", h_align, exc); raise
-  # ---- stage 3: summary (per-group n/mean/sd + independent recomputation) ----
-  h_sum = ledger.hash_inputs([("clean", sha256_file(out / clean_rel)), ("stage", "summary")])
-  st = ledger.begin("summary", h_sum)
-  if st is not None:
-   summary_rows, s_schema, recompute_ok = st["summary_rows"], st["s_schema"], st["recompute_ok"]
+     conv = fmt_sig(d * factor)
+     clean_recs.append({"key": str(k), "group": None if g is None else str(g), "value_str": conv, "value_dec": Decimal(conv)})
+  audit["missing"], audit["missing_records"], audit["type_errors"] = len(missing_recs), missing_recs, type_errs
+  for msg, n in (("%d joined row(s) with missing value excluded (no imputation).", len(missing_recs)),
+         ("%d joined row(s) with non-numeric value excluded.", len(type_errs))):
+   if n:
+    run.limitations.append(msg % n)
+  clean_labels = resolve_clean_labels(task_text, cfg, key_col, lot_col, target_unit, value_col)
+  clean_recs.sort(key=lambda r: (natural_key(r["group"]), natural_key(r["key"])))
+  clean_path = out / run.paths["cleaned"]
+  write_csv_rows(clean_path, clean_labels, [[r["key"], r["group"], r["value_str"]] for r in clean_recs])
+  audit["clean_columns"], audit["clean_rows"] = clean_labels, len(clean_recs)
+  run.check("clean_csv_written_nonempty", len(clean_recs) > 0)
+  bad = [row for row in csv.reader(read_text(clean_path).splitlines()) if row != clean_labels
+     and (len(row) != 3 or any(c.strip() == "" for c in row) or to_decimal(row[2])[1])]
+  run.check("clean_csv_no_null_or_nonnumeric_cells", not bad)
+  if bad:
+   run.status = "failed"
+   run.limitations.append("clean.csv failed the post-write no-null verification; status forced to failed.")
+  groups = OrderedDict()
+  for r in clean_recs:
+   groups.setdefault(r["group"], []).append(r["value_dec"])
+  all_groups = sorted(set(groups) | {str(g) for _, g, _ in joined if g is not None}, key=natural_key)
+  order = [str(g) for g in (cfg.get("lot_order") or [])] + [g for g in all_groups]
+  summary_rows = []
+  for g in order:
+   st = group_stats_decimals(groups.get(g, []))
+   summary_rows.append({"group": g, "n": st["n"], "mean": float(st["mean"]) if st["mean"] is not None else None, "sd": st["sd"],
+     "mean_str": fmt_num(float(st["mean"])) if st["mean"] is not None else "", "sd_str": fmt_num(st["sd"]) if st["sd"] is not None else ""})
+  s_schema = resolve_summary_labels(task_text, cfg, lot_col)
+  write_csv_rows(out / run.paths["summary"], s_schema["labels"], [place_summary_row(s_schema, s) for s in summary_rows])
+  audit["summary_columns"] = s_schema["labels"]
+  audit["summary_groups"] = [{"group": s["group"], "n": s["n"], "mean": s["mean"], "sd": s["sd"]} for s in summary_rows]
+  if not summary_rows or all(s["n"] == 0 for s in summary_rows):
+   run.limitations.append("No usable matched values; summary carries no data groups.")
+  run.ev("group statistics computed: %d group(s)" % len(summary_rows))
+  recompute_ok = recompute_group_rows(clean_path, clean_labels[1], clean_labels[2], [(s["group"], s["n"], s["mean_str"], s["sd_str"]) for s in summary_rows])
+  run.check("summary_recomputed_from_clean_csv", recompute_ok)
+  if not recompute_ok:
+   run.status = "failed"
+   run.limitations.append("Recomputation from clean.csv mismatches summary.csv; status forced to failed.")
+  vlab = cfg.get("value_label") or value_col
+  plot_rows = [s for s in summary_rows if s["mean"] is not None]
+  labels = [s["group"] for s in plot_rows]
+  ok, reason = group_figure(run, labels, [s["mean"] for s in plot_rows], [s["sd"] or 0.0 for s in plot_rows],
+               [s["n"] for s in plot_rows], "mean %s (%s)\nerror bar = sample SD (n-1)" % (vlab, target_unit),
+               str(lot_col), "Group mean +/- sample SD of %s by %s" % (vlab, lot_col))
+  run.chart_ok = ok
+  if ok:
+   audit["figure_data"] = {"labels": labels, "means": [s["mean"] for s in plot_rows],
+               "sds": [s["sd"] or 0.0 for s in plot_rows], "n": [s["n"] for s in plot_rows], "unit": target_unit}
   else:
-   t_step = time.time()
-   try:
-    groups = OrderedDict()
-    for r in clean_recs: groups.setdefault(r["group"], []).append(r["value_dec"])
-    order = [str(g) for g in (cfg.get("lot_order") or [])] + [g for g in all_groups]
-    summary_rows = []
-    for g in order:
-     stt = group_stats_decimals(groups.get(g, []))
-     summary_rows.append({"group": g, "n": stt["n"], "mean": float(stt["mean"]) if stt["mean"] is not None else None, "sd": stt["sd"],
-       "mean_str": fmt_num(float(stt["mean"])) if stt["mean"] is not None else "", "sd_str": fmt_num(stt["sd"]) if stt["sd"] is not None else ""})
-    s_schema = resolve_summary_labels(task_text, cfg, lot_col)
-    summary_out = [place_summary_row(s_schema, s) for s in summary_rows]
-    write_csv_rows(out / run.paths["summary"], s_schema["labels"], summary_out)
-    audit["summary_columns"] = s_schema["labels"]
-    audit["summary_groups"] = [{"group": s["group"], "n": s["n"], "mean": s["mean"], "sd": s["sd"]} for s in summary_rows]
-    if not summary_rows or all(s["n"] == 0 for s in summary_rows):
-     run.limitations.append("No usable matched values; summary carries no data groups.")
-    run.ev("group statistics computed: %d group(s)" % len(summary_rows))
-    recompute_ok = recompute_group_rows(out / run.paths["cleaned"], clean_labels[1], clean_labels[2], [(s["group"], s["n"], s["mean_str"], s["sd_str"]) for s in summary_rows])
-    run.check("summary_recomputed_from_clean_csv", recompute_ok)
-    if not recompute_ok:
-     run.status = "failed"
-     run.limitations.append("Recomputation from clean.csv mismatches summary.csv; status forced to failed.")
-    b_rows = [[r["key"], r["group"], r["value_str"]] for r in clean_recs]
-    b_prof = profile_cells(clean_labels, b_rows, clean_labels[1])
-    a_prof = profile_cells(s_schema["labels"], summary_out, s_schema["labels"][0])
-    raw_issues = OrderedDict([("clean_rows", len(clean_recs)), ("n_equals_1_sd_blank", sum(1 for s in summary_rows if s["n"] == 1))])
-    dm = step_metrics(b_prof, a_prof, raw_issues=raw_issues,
-      origin="step_rules" if len(b_rows) != len(summary_rows) else "none",
-      explanation="group aggregation of clean.csv (%d row(s)) into %d summary row(s) of n/mean/sample SD; n=1 leaves SD blank; every summary cell is re-derived from the written clean.csv (recompute_ok=%s)" % (len(b_rows), len(summary_rows), recompute_ok))
-    locals_state = OrderedDict([("summary_rows", summary_rows), ("s_schema", s_schema), ("recompute_ok", recompute_ok)])
-    ledger.end("summary", h_sum, step_outputs(run, [run.paths["summary"]]), locals_state, metrics=dm,
-      inputs=[{"path": clean_rel, "sha256": sha256_file(out / clean_rel)}], elapsed=time.time() - t_step)
-   except Exception as exc:
-    ledger.fail("summary", h_sum, exc); raise
-  # ---- stage 4: chart (mean +/- sample SD from summary.csv) ----
-  h_chart = ledger.hash_inputs([("summary", sha256_file(out / run.paths["summary"])), ("env", env_summary()), ("stage", "chart")])
-  st = ledger.begin("chart", h_chart)
-  if st is not None:
-   plot_rows = st["plot_rows"]
-  else:
-   t_step = time.time()
-   try:
-    vlab = cfg.get("value_label") or value_col
-    plot_rows = [s for s in summary_rows if s["mean"] is not None]
-    labels = [s["group"] for s in plot_rows]
-    ok, reason = group_figure(run, labels, [s["mean"] for s in plot_rows], [s["sd"] or 0.0 for s in plot_rows],
-                 [s["n"] for s in plot_rows], "mean %s (%s)\nerror bar = sample SD (n-1)" % (vlab, target_unit),
-                 str(lot_col), "Group mean +/- sample SD of %s by %s" % (vlab, lot_col))
-    run.chart_ok = ok
-    if ok:
-     audit["figure_data"] = {"labels": labels, "means": [s["mean"] for s in plot_rows],
-                 "sds": [s["sd"] or 0.0 for s in plot_rows], "n": [s["n"] for s in plot_rows], "unit": target_unit}
-    else:
-     audit["figure_data"], audit["figure_error"] = None, reason or "no groups to plot"
-     run.limitations.append("No chart: %s. Tables/audit are complete; install matplotlib to regenerate." % audit["figure_error"])
-    empty_chart_groups = [s["group"] for s in summary_rows if s["mean"] is None]
-    if empty_chart_groups:
-     run.limitations.append("Group(s) %r have no valid values and are not drawn in the chart." % empty_chart_groups)
-    run.check("figure_nonempty", run.chart_ok)
-    for s in plot_rows:
-     run.check("figure_matches_summary_%s" % s["group"],
-         (audit["figure_data"]["means"][labels.index(s["group"])] == s["mean"]) if run.chart_ok else None)
-    m = OrderedDict([("series", len(plot_rows)), ("samples", sum(s["n"] for s in plot_rows)),
-      ("output_bytes", (out / run.paths["chart"]).stat().st_size if (run.chart_ok and (out / run.paths["chart"]).is_file()) else 0),
-      ("diagnosis", OrderedDict([("step_changed", bool(run.chart_ok)), ("origin", "artifact_only" if run.chart_ok else "chart_unavailable"),
-        ("explanation", "bar chart of mean +/- sample SD taken from summary.csv; no reported number is recomputed here")]))])
-    ledger.end("chart", h_chart, step_outputs(run, [run.paths["chart"]], optional=(run.paths["chart"],)), {"plot_rows": plot_rows}, metrics=m,
-      inputs=[{"path": run.paths["summary"], "sha256": sha256_file(out / run.paths["summary"])}], elapsed=time.time() - t_step)
-   except Exception as exc:
-    ledger.fail("chart", h_chart, exc); raise
-  # ---- stage 5: report (status, provenance, report.md) ----
-  chart_sha = sha256_file(out / run.paths["chart"]) if (run.chart_ok and (out / run.paths["chart"]).is_file()) else "-"
-  h_report = ledger.hash_inputs([("clean", sha256_file(out / clean_rel)), ("summary", sha256_file(out / run.paths["summary"])),
-    ("chart", chart_sha), ("state", sha256_text(json_stable(run_snapshot(run)))),
-    ("summary_rows", sha256_text(json_stable(summary_rows))), ("stage", "report")])
-  st = ledger.begin("report", h_report)
-  if st is not None:
-   run.provenance = st.get("provenance") or []
-  else:
-   t_step = time.time()
-   try:
-    main_conf = [r["key"] for r in audit["key_checks"]["main"]["measurement_repeats"]] if policy == "exclude" else []
-    look_conf = [c["key"] for c in audit["key_checks"]["lookup"]["lookup_key_conflicts"]]
-    unmatched_m = audit["unmatched"]["main_keys_without_group"]
-    unmatched_l = audit["unmatched"]["lookup_keys_without_measurement"]
-    missing_recs = audit.get("missing_records") or []
-    type_errs = audit.get("type_errors") or []
-    if run.status != "failed":
-     run.status = ("ok" if (run.chart_ok and clean_recs and summary_rows and recompute_ok) else "partial")
-    excluded = ([["%s" % k, "%s.%s" % (main_t, key_col), "repeated measurement key excluded by repeat_policy=exclude"] for k in main_conf]
+   audit["figure_data"], audit["figure_error"] = None, reason or "no groups to plot"
+   run.limitations.append("No chart: %s. Tables/audit are complete; install matplotlib to regenerate." % audit["figure_error"])
+  empty_chart_groups = [s["group"] for s in summary_rows if s["mean"] is None]
+  if empty_chart_groups:
+   run.limitations.append("Group(s) %r have no valid values and are not drawn in the chart." % empty_chart_groups)
+  run.check("figure_nonempty", run.chart_ok)
+  for s in plot_rows:
+   run.check("figure_matches_summary_%s" % s["group"],
+       (audit["figure_data"]["means"][labels.index(s["group"])] == s["mean"]) if run.chart_ok else None)
+  if run.status != "failed":
+   run.status = ("ok" if (run.chart_ok and clean_recs and summary_rows and recompute_ok) else "partial")
+  excluded = ([["%s" % k, "%s.%s" % (main_t, key_col), "repeated measurement key excluded by repeat_policy=exclude"] for k in main_conf]
         + [["%s" % k, "%s.%s" % (look_t, look_key), "lookup key mapping to multiple groups"] for k in look_conf]
         + [["%s" % k, "%s.%s" % (main_t, key_col), "no matching lookup group (inner join)"] for k in unmatched_m]
         + [["%s" % k, "%s.%s" % (look_t, look_key), "no matching measurement (not joined)"] for k in unmatched_l]
         + [["%s" % m["key"], "%s.%s" % (main_t, key_col), "missing value after join (not imputed)"] for m in missing_recs]
         + [["%s" % e["key"], "%s.%s" % (main_t, key_col), "non-numeric value after join (%s)" % e["error"]] for e in type_errs])
-    results_rows = [[s["group"], s["n"], s["mean_str"] or "NA", s["sd_str"] if s["n"] >= 2 else ("n/a (n=1)" if s["n"] == 1 else "NA")] for s in summary_rows]
-    prov = provenance_rows_a(run, summary_rows, schema, factor_str, len(clean_recs), audit.get("joined"), target_unit)
-    run.provenance = prov
-    sections = [ ("Status and data source", [ "Status: **%s** (schema resolution: %s)." % (run.status, schema["resolution"]), "",
-        "- SQLite `%s` (sha256 `%s`) read-only; tables `%s` (%d raw / %d distinct) and `%s` (%d raw / %d distinct)."
-        % (Path(db_path).name, audit["input"]["sha256"], main_t, audit["%s_raw" % main_t], audit["%s_unique" % main_t],
-         look_t, audit["%s_raw" % look_t], audit["%s_unique" % look_t]),
-        "- Keys `%s.%s` = `%s.%s`; group `%s.%s`; joined %d; clean %d (missing %d, non-numeric %d)."
-        % (main_t, key_col, look_t, look_key, look_t, lot_col, audit.get("joined", 0), len(clean_recs), len(missing_recs), len(type_errs)),
-        "- Dedup via `SELECT DISTINCT`; lookup conflicts excluded (no many-to-many); repeat_policy=%s; no imputation; sample SD n-1 (n=1 blank)." % policy,
-        "- Environment: %s." % env_summary()]),
-      ("Unit conversion", [ "- `%s` as `%s` -> `%s`, exact factor `%s` (%s); no magnitude guessing."
-        % (value_col, source_unit or "unannotated", target_unit, factor_str, (audit.get("unit_conversion") or {}).get("note", ""))]), ("Results by %s (unit %s)" % (lot_col, target_unit),
-      md_table([lot_col, "n", "mean (%s)" % target_unit, "sample SD (%s)" % target_unit], results_rows)),
-      ("Excluded keys", md_table(["key", "table", "reason"], excluded or [["-", "-", "none"]])),
-      ("Step ledger (process evidence)", md_table(["step", "status", "input shape", "output shape", "change origin", "input sha256", "outputs (sha256)"], ledger.report_rows())),
-      ("Number provenance (report -> step -> table)", provenance_table(prov)),
-      ("Limitations", ["- " + x for x in run.limitations]), ("Reproducibility", [
-        "- Script `%s` v%s copied to the code path; log `%s`; audit `%s`; SQL in `sqlite_queries.sql`."
-        % (Path(run.script).name, VERSION, run.paths["log"], run.paths["audit"]),
-        "- Reproduce: `python pipeline.py --case <case.json> --out <out>`; `--resume` reuses unchanged steps; `--verify` replays and compares hashes; UTF-8 comma CSV, %d significant digits." % SIG])]
-    ensure_default_limitation(run)
-    write_text(out / run.paths["report"], render_report("D4 two-table alignment report (case %s)" % run.cid, sections))
-    run.ev("report written")
-    m = OrderedDict([("sections", len(sections)), ("limitations", len(run.limitations)),
-      ("output_bytes", (out / run.paths["report"]).stat().st_size if (out / run.paths["report"]).is_file() else 0),
-      ("diagnosis", OrderedDict([("step_changed", False), ("origin", "artifact_only"),
-        ("explanation", "report rendered from summary.csv / audit.json values; every reported number is listed in the provenance table")]))])
-    locals_state = OrderedDict([("provenance", prov)])
-    ledger.end("report", h_report, step_outputs(run, [run.paths["report"]]), locals_state, metrics=m,
-      inputs=[{"path": clean_rel, "sha256": sha256_file(out / clean_rel)},
-              {"path": run.paths["summary"], "sha256": sha256_file(out / run.paths["summary"])},
-              {"path": run.paths["chart"], "sha256": chart_sha}],
-      elapsed=time.time() - t_step)
-   except Exception as exc:
-    ledger.fail("report", h_report, exc); raise
+  results_rows = [[s["group"], s["n"], s["mean_str"] or "NA", s["sd_str"] if s["n"] >= 2 else ("n/a (n=1)" if s["n"] == 1 else "NA")] for s in summary_rows]
+  sections = [ ("Status and data source", [ "Status: **%s** (schema resolution: %s)." % (run.status, schema["resolution"]), "",
+      "- SQLite `%s` (sha256 `%s`) read-only; tables `%s` (%d raw / %d distinct) and `%s` (%d raw / %d distinct)."
+      % (Path(db_path).name, audit["input"]["sha256"], main_t, audit["%s_raw" % main_t], audit["%s_unique" % main_t],
+       look_t, audit["%s_raw" % look_t], audit["%s_unique" % look_t]),
+      "- Keys `%s.%s` = `%s.%s`; group `%s.%s`; joined %d; clean %d (missing %d, non-numeric %d)."
+      % (main_t, key_col, look_t, look_key, look_t, lot_col, len(joined), len(clean_recs), len(missing_recs), len(type_errs)),
+      "- Dedup via `SELECT DISTINCT`; lookup conflicts excluded (no many-to-many); repeat_policy=%s; no imputation; sample SD n-1 (n=1 blank)." % policy,
+      "- Environment: %s." % env_summary()]),
+    ("Unit conversion", [ "- `%s` as `%s` -> `%s`, exact factor `%s` (%s); no magnitude guessing."
+      % (value_col, source_unit or "unannotated", target_unit, format(factor, "f"), note)]), ("Results by %s (unit %s)" % (lot_col, target_unit),
+    md_table([lot_col, "n", "mean (%s)" % target_unit, "sample SD (%s)" % target_unit], results_rows)),
+    ("Excluded keys", md_table(["key", "table", "reason"], excluded or [["-", "-", "none"]])),
+    ("Limitations", ["- " + x for x in run.limitations]), ("Reproducibility", [
+      "- Script `%s` v%s copied to the code path; log `%s`; audit `%s`; SQL in `sqlite_queries.sql`."
+      % (Path(run.script).name, VERSION, run.paths["log"], run.paths["audit"]),
+      "- Reproduce: `python pipeline.py --case <case.json> --out <out>`; UTF-8 comma CSV, %d significant digits." % SIG])]
+  ensure_default_limitation(run)
+  write_text(out / run.paths["report"], render_report("D4 two-table alignment report (case %s)" % run.cid, sections))
+  run.ev("report written")
  finally:
   try:
    con.close()
@@ -1717,256 +1278,163 @@ def decimal_series(rows, columns, col):
   i = columns.index(col)
   return [d for d in (to_decimal(r[i])[0] for r in rows) if d is not None]
 def run_mode_b(run, db_path, csv_path, task_text):
- cfg, audit, out = run.cfg, run.audit, run.out
- ledger = run.ledger
- audit["mode"] = "single_table_analysis"
- ledger.set_mode("single_table_analysis", task_text)
- if db_path is not None:
-  if not os.path.isfile(db_path): raise PipelineError("SQLite database not found: %s" % db_path)
-  input_path, in_sha = Path(db_path), sha256_file(db_path)
-  snap_rel = "input_snapshot.sqlite"
- else:
-  if not os.path.isfile(csv_path): raise PipelineError("table file not found: %s" % csv_path)
-  input_path, in_sha = Path(csv_path), sha256_file(csv_path)
-  snap_rel = "input_snapshot" + Path(csv_path).suffix.lower()
- # ---- stage 1: load_input (read-only load, snapshot, exact-duplicate removal, profile) ----
- h_load = ledger.hash_inputs([("input", in_sha), ("stage", "load_input")])
- st = ledger.begin("load_input", h_load)
- if st is not None:
-  table, prof, raw_rows_count, dups = st["table"], st["prof"], st["raw_rows_count"], st["dups"]
-  raw_profile, dedup_profile = st["raw_profile"], st["dedup_profile"]
- else:
-  t_step = time.time()
-  try:
-   if db_path is not None:
-    audit["input"] = {"file": Path(db_path).name, "sha256": in_sha, "kind": "sqlite"}
+  cfg, audit, out = run.cfg, run.audit, run.out
+  audit["mode"] = "single_table_analysis"
+  if db_path is not None:
+    if not os.path.isfile(db_path): raise PipelineError("SQLite database not found: %s" % db_path)
+    audit["input"] = {"file": Path(db_path).name, "sha256": sha256_file(db_path), "kind": "sqlite"}
     snap = out / "input_snapshot.sqlite"
     if Path(db_path).resolve() != snap.resolve(): shutil.copyfile(db_path, snap)
     table = load_sqlite_rows(db_path, cfg)
     audit["sqlite_table"], audit["sqlite_tables"] = table["table"], table["tables"]
     write_sql_file(run, table["sql"])
-   else:
-    audit["input"] = {"file": Path(csv_path).name, "sha256": in_sha, "kind": "csv"}
+  else:
+    if not os.path.isfile(csv_path): raise PipelineError("table file not found: %s" % csv_path)
+    audit["input"] = {"file": Path(csv_path).name, "sha256": sha256_file(csv_path), "kind": "csv"}
     snap = out / ("input_snapshot" + Path(csv_path).suffix.lower())
     if Path(csv_path).resolve() != snap.resolve(): shutil.copyfile(csv_path, snap)
     table = load_csv_rows(csv_path, cfg)
     audit["csv_format"] = {"delimiter": repr(table["delimiter"]), "encoding": table["encoding"]}
-   if not table["rows"] or not any(not is_null(c) for r in table["rows"] for c in r):
+  if not table["rows"] or not any(not is_null(c) for r in table["rows"] for c in r):
     raise PipelineError("table %r is empty (no data rows); empty tables are a hard failure (exit 1)"
       % (audit.get("sqlite_table") or audit["input"]["file"]))
-   run.ev("loaded table read-only: %s" % audit["input"]["file"])
-   raw_rows, sigs, keep, dups = table["rows"], OrderedDict(), [], []
-   for idx, r in enumerate(raw_rows, start=1):
+  run.ev("loaded table read-only: %s" % audit["input"]["file"])
+  raw_rows, sigs, keep, dups = table["rows"], OrderedDict(), [], []
+  for idx, r in enumerate(raw_rows, start=1):
     sig = tuple(str(v) for v in r)
     if sig in sigs: dups.append({"row_index": idx, "identical_to_row": sigs[sig]})
     else:
-     sigs[sig] = idx
-     keep.append(r)
-   table["rows"] = keep
-   audit["profile"] = {"rows_raw": len(raw_rows), "rows_clean": len(keep), "columns": table["columns"], "duplicate_row_indices": [d["row_index"] for d in dups]}
-   if dups:
+      sigs[sig] = idx
+      keep.append(r)
+  table["rows"] = keep
+  audit["profile"] = {"rows_raw": len(raw_rows), "rows_clean": len(keep), "columns": table["columns"], "duplicate_row_indices": [d["row_index"] for d in dups]}
+  if dups:
     run.limitations.append("%d exact duplicate row(s) removed (indices in audit; nothing imputed)." % len(dups))
-   prof = profile_columns(table)
-   audit["profile"]["columns_detail"] = prof
-   missing_cells = {c: p["missing"] for c, p in prof.items() if p["missing"]}
-   if missing_cells: run.limitations.append("Missing cells (never imputed): %r" % missing_cells)
-   run.ev("profiled %d row(s) x %d column(s)" % (len(keep), len(table["columns"])))
-   raw_profile = profile_cells(table["columns"], raw_rows)
-   dedup_profile = profile_cells(table["columns"], keep)
-   raw_issues = OrderedDict([("duplicate_rows", len(dups)), ("duplicate_row_indices", [d["row_index"] for d in dups]),
-     ("missing_cells", raw_profile["missing_cells"]), ("columns", len(table["columns"]))])
-   dm = step_metrics(raw_profile, dedup_profile, raw_issues=raw_issues,
-     origin="step_rules" if dups else ("raw_data" if raw_profile.get("missing_cells", 0) else "none"),
-     explanation="read-only load (input sha256 unchanged); %d exact duplicate row(s) removed with row indices; %d missing cell(s) preserved (never imputed)"
-       % (len(dups), raw_profile["missing_cells"]))
-   locals_state = OrderedDict([("table", table), ("prof", prof), ("raw_rows_count", len(raw_rows)),
-     ("dups", dups), ("raw_profile", raw_profile), ("dedup_profile", dedup_profile)])
-   outs = [snap_rel] + (["sqlite_queries.sql"] if db_path is not None else [])
-   ledger.end("load_input", h_load, step_outputs(run, outs), locals_state, metrics=dm,
-     inputs=[{"path": input_path.name, "sha256": in_sha}], elapsed=time.time() - t_step)
-  except Exception as exc:
-   ledger.fail("load_input", h_load, exc); raise
- # ---- stage 2: clean (schema resolution, unit conversion, clean.csv) ----
- h_clean = ledger.hash_inputs([("input", in_sha), ("stage", "clean")])
- st = ledger.begin("clean", h_clean)
- if st is not None:
-  table, prof = st["table"], st["prof"]
-  group_col, value_col, numeric_cols, target_col = st["group_col"], st["value_col"], st["numeric_cols"], st["target_col"]
-  id_like, source_unit, target_unit, factor_str = st["id_like"], st["source_unit"], st["target_unit"], st["factor_str"]
-  explicit_groups, explicit_values = st["explicit_groups"], st["explicit_values"]
- else:
-  t_step = time.time()
-  try:
-   explicit_groups, explicit_values = parse_explicit_columns(task_text, table["columns"])
-   gtokens = task_group_tokens(task_text, strong_only=True)
-   if gtokens and not cfg.get("group") and not explicit_groups:
+  prof = profile_columns(table)
+  audit["profile"]["columns_detail"] = prof
+  missing_cells = {c: p["missing"] for c, p in prof.items() if p["missing"]}
+  if missing_cells: run.limitations.append("Missing cells (never imputed): %r" % missing_cells)
+  run.ev("profiled %d row(s) x %d column(s)" % (len(keep), len(table["columns"])))
+  explicit_groups, explicit_values = parse_explicit_columns(task_text, table["columns"])
+  gtokens = task_group_tokens(task_text, strong_only=True)
+  if gtokens and not cfg.get("group") and not explicit_groups:
+    # The task text names a grouping column that does not exist in the table:
+    # never silently substitute a heuristic group column (and do not let a
+    # heuristic column tie mask the real problem).
     tmpl_cols = OrderedDict((c, sample_values([r[i] for r in table["rows"]])) for i, c in enumerate(table["columns"]))
     raise NeedsConfig("task text asks to group by %r but that column does not exist in the table (available: %s); refusing to substitute a heuristic group column - pass --group or fix the task text"
       % (gtokens, ", ".join(table["columns"])),
       OrderedDict([("group", [c for c, p in prof.items() if p["type"] in ("text", "mixed")]), ("columns", tmpl_cols)]))
-   group_col, id_like = detect_group_column(prof, cfg, len(table["rows"]), task_text, rows=table["rows"], columns=table["columns"])
-   numeric_cols = [c for c, p in prof.items() if p["type"] in ("numeric", "mixed") and c != group_col and p["unique"] > 1]
-   value_col = (next((str(cfg[k]) for k in ("value", "target") if cfg.get(k)), None)
-     or next((c for c in explicit_values if c in numeric_cols), None))
-   if value_col is None and numeric_cols:
+  group_col, id_like = detect_group_column(prof, cfg, len(keep), task_text, rows=table["rows"], columns=table["columns"])
+  numeric_cols = [c for c, p in prof.items() if p["type"] in ("numeric", "mixed") and c != group_col and p["unique"] > 1]
+  value_col = (next((str(cfg[k]) for k in ("value", "target") if cfg.get(k)), None)
+    or next((c for c in explicit_values if c in numeric_cols), None))
+  if value_col is None and numeric_cols:
     value_ranked = []
     for c in numeric_cols:
-     i = table["columns"].index(c)
-     vals = [r[i] for r in table["rows"] if not is_null(r[i])]
-     score = 2.0 if infer_unit_from_column(c) else 0.0
-     if any((isinstance(v, float) and not float(v).is_integer()) or (isinstance(v, str) and ("." in v or "," in v)) for v in vals):
-      score += 1.0
-     value_ranked.append({"name": c, "score": score, "card": prof[c]["unique"]})
+      i = table["columns"].index(c)
+      vals = [r[i] for r in table["rows"] if not is_null(r[i])]
+      score = 2.0 if infer_unit_from_column(c) else 0.0
+      if any((isinstance(v, float) and not float(v).is_integer()) or (isinstance(v, str) and ("." in v or "," in v)) for v in vals):
+        score += 1.0
+      value_ranked.append({"name": c, "score": score, "card": prof[c]["unique"]})
     value_ranked.sort(key=lambda r: (-r["score"], natural_key(r["name"])))
     if group_col and len(value_ranked) > 1 and (value_ranked[0]["score"] - value_ranked[1]["score"]) < TIE_MARGIN:
-     refuse_column_guess("value column", "value", value_ranked[:2], rows=table["rows"], columns=table["columns"])
+      refuse_column_guess("value column", "value", value_ranked[:2], rows=table["rows"], columns=table["columns"])
     value_col = next((c for c in numeric_cols if infer_unit_from_column(c)), None) or value_ranked[0]["name"]
-   target_col = str(cfg["target"]) if cfg.get("target") else None
-   if target_col and target_col not in table["columns"]:
+  target_col = str(cfg["target"]) if cfg.get("target") else None
+  if target_col and target_col not in table["columns"]:
     raise PipelineError("configured target column not found: %s (available: %s)" % (target_col, ", ".join(table["columns"])))
-   for role, col in (("group", group_col), ("value", value_col)):
+  for role, col in (("group", group_col), ("value", value_col)):
     if col is not None and str(col) not in table["columns"]:
-     raise PipelineError("configured %s column not found: %s (available: %s)" % (role, col, ", ".join(table["columns"])))
-   if value_col is None:
+      raise PipelineError("configured %s column not found: %s (available: %s)" % (role, col, ", ".join(table["columns"])))
+  if value_col is None:
     raise NeedsConfig("no numeric analysis column found; pass --value", {"value": table["columns"]})
-   if id_like and not cfg.get("group"):
+  if id_like and not cfg.get("group"):
     run.limitations.append("Suspected ID-like column(s) %r excluded from group-column detection (unique values close to the row count, so no meaningful within-group repetition is possible); pass --group to force grouping." % id_like)
-   audit["analysis_schema"] = {"group": group_col, "value": value_col, "numeric_columns": numeric_cols, "regression_target": target_col,
-     "id_like_columns": id_like,
-     "group_from_task_text": bool(group_col and group_col in explicit_groups), "value_from_task_text": bool(value_col and value_col in explicit_values)}
-   source_unit = cfg.get("source_unit") or infer_unit_from_column(value_col) or ""
-   target_unit = infer_target_unit(task_text, cfg)
-   factor = Decimal(1)
-   if target_unit:
+  audit["analysis_schema"] = {"group": group_col, "value": value_col, "numeric_columns": numeric_cols, "regression_target": target_col,
+    "id_like_columns": id_like,
+    "group_from_task_text": bool(group_col and group_col in explicit_groups), "value_from_task_text": bool(value_col and value_col in explicit_values)}
+  source_unit = cfg.get("source_unit") or infer_unit_from_column(value_col) or ""
+  target_unit = infer_target_unit(task_text, cfg)
+  factor = Decimal(1)
+  if target_unit:
     factor, note = compute_conversion(source_unit, target_unit, cfg)
     if factor is None:
-     raise NeedsConfig("unit conversion refused: %s" % note, {"source_unit": source_unit or None, "target_unit": target_unit, "value": value_col})
+      raise NeedsConfig("unit conversion refused: %s" % note, {"source_unit": source_unit or None, "target_unit": target_unit, "value": value_col})
     audit["unit_conversion"] = {"source_unit": source_unit, "target_unit": target_unit, "factor": float(factor), "note": note}
     run.limitations.append("Values of %s converted %s -> %s (exact Decimal factor %s)." % (value_col, source_unit, target_unit, format(factor, "f")))
-   vi = table["columns"].index(value_col)
-   before_rows = [list(r) for r in table["rows"]]
-   for r in table["rows"]:
+  vi = table["columns"].index(value_col)
+  for r in table["rows"]:
     d, err = to_decimal(r[vi])
     if err is None: r[vi] = fmt_sig(d * factor)
-   clean_path = out / run.paths["cleaned"]
-   after_rows = [["" if v is None else str(v) for v in r] for r in table["rows"]]
-   write_csv_rows(clean_path, table["columns"], after_rows)
-   audit["clean_rows"] = len(table["rows"])
-   audit["clean_csv_format"] = OrderedDict([("encoding", "utf-8"), ("decimal_separator", "."),
-     ("note", "the analysis value column is normalized to dot-decimal strings; all other columns keep their original cell text verbatim (decimal commas and local formats are preserved, not normalized)")])
-   run.check("clean_csv_written", clean_path.is_file())
-   b_prof = profile_cells(table["columns"], before_rows, group_col)
-   a_prof = profile_cells(table["columns"], after_rows, group_col)
-   b_prof["invalid_values"] = count_non_numeric(before_rows, vi)
-   a_prof["invalid_values"] = count_non_numeric(after_rows, vi)
-   raw_issues = OrderedDict([("missing_cells", b_prof["missing_cells"]), ("non_numeric_value_cells", b_prof["invalid_values"]),
-     ("duplicate_rows_removed_at_load", len(dups))])
-   expl = ("schema resolved (group=%s, value=%s); value column normalized to dot-decimal%s; rows unchanged (%d); missing/non-numeric values kept, never imputed (invalid cells in value column: %d)"
-     % (group_col or "none", value_col, (" and converted %s -> %s with exact factor %s" % (source_unit, target_unit, format(factor, "f"))) if target_unit else "",
-        len(table["rows"]), b_prof["invalid_values"]))
-   dm = step_metrics(b_prof, a_prof, raw_issues=raw_issues, origin="none", explanation=expl,
-     extra={"value_column": value_col, "rows_unchanged": True,
-            "value_cells_normalized": sum(1 for r in before_rows if not is_null(r[vi]))})
-   locals_state = OrderedDict([("table", table), ("prof", prof), ("group_col", group_col), ("value_col", value_col),
-     ("numeric_cols", numeric_cols), ("target_col", target_col), ("id_like", id_like),
-     ("source_unit", source_unit), ("target_unit", target_unit), ("factor_str", format(factor, "f")),
-     ("explicit_groups", explicit_groups), ("explicit_values", explicit_values)])
-   ledger.end("clean", h_clean, step_outputs(run, [run.paths["cleaned"]]), locals_state, metrics=dm,
-     inputs=[{"path": snap_rel, "sha256": sha256_file(out / snap_rel)}], elapsed=time.time() - t_step)
-  except Exception as exc:
-   ledger.fail("clean", h_clean, exc); raise
- # ---- stage 3: statistics (summary.csv, Welch, Pearson, optional OLS) ----
- h_stats = ledger.hash_inputs([("clean", sha256_file(out / run.paths["cleaned"])), ("stage", "statistics")])
- st = ledger.begin("statistics", h_stats)
- if st is not None:
-  summary_header, summary_rows = st["summary_header"], st["summary_rows"]
- else:
-  t_step = time.time()
-  try:
-   vi = table["columns"].index(value_col)
-   if group_col:
+  clean_path = out / run.paths["cleaned"]
+  write_csv_rows(clean_path, table["columns"], [["" if v is None else str(v) for v in r] for r in table["rows"]])
+  audit["clean_rows"] = len(table["rows"])
+  audit["clean_csv_format"] = OrderedDict([("encoding", "utf-8"), ("decimal_separator", "."),
+    ("note", "the analysis value column is normalized to dot-decimal strings; all other columns keep their original cell text verbatim (decimal commas and local formats are preserved, not normalized)")])
+  run.check("clean_csv_written", clean_path.is_file())
+  if group_col:
     gi = table["columns"].index(group_col)
     groups = OrderedDict()
     for r in table["rows"]:
-     if str(r[gi]).strip(): groups.setdefault(str(r[gi]), []).append(r[vi])
+      if str(r[gi]).strip(): groups.setdefault(str(r[gi]), []).append(r[vi])
     order = sorted(groups, key=natural_key)
     stats = OrderedDict((g, group_stats_decimals([d for d in (to_decimal(v)[0] for v in groups[g]) if d is not None])) for g in order)
-    audit["group_stats"] = {g: {k: (float(v) if isinstance(v, Decimal) else v) for k, v in stt.items()} for g, stt in stats.items()}
+    audit["group_stats"] = {g: {k: (float(v) if isinstance(v, Decimal) else v) for k, v in st.items()} for g, st in stats.items()}
     summary_header = [group_col, "n", "mean", "sd", "median", "min", "max", "iqr"]
     welch = welch_test([[float(x) for x in (to_decimal(v)[0] for v in groups[g]) if x is not None] for g in order if len(groups[g]) >= 2])
     audit["welch"] = welch
     if welch is None: run.limitations.append("Group comparison skipped: fewer than two groups with n>=2.")
-   else:
+  else:
     stats = OrderedDict((c, group_stats_decimals(decimal_series(table["rows"], table["columns"], c))) for c in numeric_cols)
-    audit["column_stats"] = {c: {k: (float(v) if isinstance(v, Decimal) else v) for k, v in stt.items()} for c, stt in stats.items()}
+    audit["column_stats"] = {c: {k: (float(v) if isinstance(v, Decimal) else v) for k, v in st.items()} for c, st in stats.items()}
     summary_header = ["column", "n", "mean", "sd", "median", "min", "max", "iqr"]
     audit["welch"] = None
     run.limitations.append("No grouping column detected; column-wise descriptive statistics reported instead.")
-   summary_rows = [[lab, stt["n"], fmt_num(stt["mean"]), fmt_num(stt["sd"]),
-           fmt_num(stt["median"]), fmt_num(stt["min"]), fmt_num(stt["max"]),
-           fmt_num(stt["iqr"])] for lab, stt in stats.items()]
-   write_csv_rows(out / run.paths["summary"], summary_header, summary_rows)
-   run.ev("summary statistics computed: %d row(s)" % len(summary_rows))
-   corr = None
-   if len(numeric_cols) >= 2:
+  # fmt_num renders None as "" - empty numeric groups never reach float(None).
+  summary_rows = [[lab, st["n"], fmt_num(st["mean"]), fmt_num(st["sd"]),
+          fmt_num(st["median"]), fmt_num(st["min"]), fmt_num(st["max"]),
+          fmt_num(st["iqr"])] for lab, st in stats.items()]
+  write_csv_rows(out / run.paths["summary"], summary_header, summary_rows)
+  run.ev("summary statistics computed: %d row(s)" % len(summary_rows))
+  corr = None
+  if len(numeric_cols) >= 2:
     idxs = [table["columns"].index(c) for c in numeric_cols]
     r_mat, n_mat = [], []
     for i, ca in enumerate(numeric_cols):
-     r_row, n_row = [], []
-     for j in range(len(numeric_cols)):
-      pairs = [] if i == j else [(float(a), float(b)) for a, b in ((to_decimal(r[idxs[i]])[0], to_decimal(r[idxs[j]])[0]) for r in table["rows"]) if a is not None and b is not None]
-      r_val = 1.0 if i == j else pearson_r([p[0] for p in pairs], [p[1] for p in pairs])[0]
-      r_row.append(round(r_val, 6) if r_val is not None else None)
-      n_row.append(len(pairs) if i != j else len(decimal_series(table["rows"], table["columns"], ca)))
-     r_mat.append(r_row)
-     n_mat.append(n_row)
+      r_row, n_row = [], []
+      for j in range(len(numeric_cols)):
+        pairs = [] if i == j else [(float(a), float(b)) for a, b in ( (to_decimal(r[idxs[i]])[0], to_decimal(r[idxs[j]])[0]) for r in table["rows"]) if a is not None and b is not None]
+        r_val = 1.0 if i == j else pearson_r([p[0] for p in pairs], [p[1] for p in pairs])[0]
+        r_row.append(round(r_val, 6) if r_val is not None else None)
+        n_row.append(len(pairs) if i != j else len(decimal_series(table["rows"], table["columns"], ca)))
+      r_mat.append(r_row)
+      n_mat.append(n_row)
     corr = {"columns": numeric_cols, "r": r_mat, "n": n_mat, "method": "Pearson r, pairwise complete observations"}
     audit["correlation"] = corr
-   regression = None
-   if target_col and len(numeric_cols) >= 2:
+  regression = None
+  if target_col and len(numeric_cols) >= 2:
     pred_cols = [c for c in numeric_cols if c != target_col]
     ti, pidx = table["columns"].index(target_col), [table["columns"].index(c) for c in pred_cols]
     X, y = [], []
     for r in table["rows"]:
-     dy, dp = to_decimal(r[ti]), [to_decimal(r[pi]) for pi in pidx]
-     if dy[0] is not None and all(d is not None for d, _ in dp):
-      X.append([1.0] + [float(d) for d, _ in dp])
-      y.append(float(dy[0]))
+      dy, dp = to_decimal(r[ti]), [to_decimal(r[pi]) for pi in pidx]
+      if dy[0] is not None and all(d is not None for d, _ in dp):
+        X.append([1.0] + [float(d) for d, _ in dp])
+        y.append(float(dy[0]))
     regression = regression_summary(X, y, pred_cols)
     if regression is None:
-     if not X: run.limitations.append("Regression skipped: no complete numeric rows for target %s." % target_col)
-     else: run.limitations.append("Regression skipped: complete-case n (%d) too small." % len(y))
+      if not X: run.limitations.append("Regression skipped: no complete numeric rows for target %s." % target_col)
+      else: run.limitations.append("Regression skipped: complete-case n (%d) too small." % len(y))
     audit["regression"] = regression
     if regression and not regression.get("singular"):
-     run.limitations.append("OLS summary with %s as target; association only, no causal claim." % target_col)
-   elif target_col:
+      run.limitations.append("OLS summary with %s as target; association only, no causal claim." % target_col)
+  elif target_col:
     audit["regression"] = None
     run.limitations.append("Regression skipped: at least two numeric columns (target plus predictor(s)) are required.")
-   b_prof = profile_cells(table["columns"], [["" if v is None else v for v in r] for r in table["rows"]], group_col)
-   a_prof = profile_cells(summary_header, summary_rows, summary_header[0])
-   raw_issues = OrderedDict([("clean_rows", len(table["rows"])), ("groups_or_columns", len(summary_rows)),
-     ("missing_value_cells", b_prof["missing_cells"])])
-   dm = step_metrics(b_prof, a_prof, raw_issues=raw_issues,
-     origin="step_rules" if len(table["rows"]) != len(summary_rows) else "none",
-     explanation="statistics computed from clean.csv (%d row(s)) into %d summary row(s) of n/mean/sample SD/median/min/max/IQR; Welch test, Pearson r and optional OLS use the same cleaned rows; missing/non-numeric cells excluded pairwise, never imputed"
-       % (len(table["rows"]), len(summary_rows)),
-     extra={"welch": (audit.get("welch") or {}).get("test"), "correlation": bool(audit.get("correlation")),
-            "regression": bool(audit.get("regression") and not audit["regression"].get("singular"))})
-   locals_state = OrderedDict([("summary_header", summary_header), ("summary_rows", summary_rows)])
-   ledger.end("statistics", h_stats, step_outputs(run, [run.paths["summary"]]), locals_state, metrics=dm,
-     inputs=[{"path": run.paths["cleaned"], "sha256": sha256_file(out / run.paths["cleaned"])}], elapsed=time.time() - t_step)
-  except Exception as exc:
-   ledger.fail("statistics", h_stats, exc); raise
- # ---- stage 4: chart (mean +/- sample SD from summary.csv) ----
- h_chart = ledger.hash_inputs([("summary", sha256_file(out / run.paths["summary"])), ("env", env_summary()), ("stage", "chart")])
- st = ledger.begin("chart", h_chart)
- if st is not None:
-  fig_reason, skipped_chart_groups = st["fig_reason"], st["skipped_chart_groups"]
- else:
-  t_step = time.time()
-  try:
-   fig_reason, skipped_chart_groups = None, []
-   if group_col:
+  fig_reason, skipped_chart_groups = None, []
+  if group_col:
     plot_rows = [r for r in summary_rows if r[2]]
     skipped_chart_groups = [r[0] for r in summary_rows if not r[2]]
     ok, fig_reason = group_figure(run, [r[0] for r in plot_rows], [float(r[2]) for r in plot_rows],
@@ -1974,108 +1442,69 @@ def run_mode_b(run, db_path, csv_path, task_text):
       "mean %s\nerror bar = sample SD (n-1)" % value_col, str(group_col), "Group mean +/- sample SD of %s" % value_col)
     run.chart_ok = ok
     if ok:
-     audit["figure_data"] = {"labels": [r[0] for r in plot_rows], "means": [float(r[2]) for r in plot_rows],
-       "sds": [float(r[3]) if r[3] else 0.0 for r in plot_rows], "n": [r[1] for r in plot_rows],
-       "unit": target_unit or source_unit or ""}
+      audit["figure_data"] = {"labels": [r[0] for r in plot_rows], "means": [float(r[2]) for r in plot_rows],
+        "sds": [float(r[3]) if r[3] else 0.0 for r in plot_rows], "n": [r[1] for r in plot_rows],
+        "unit": target_unit or source_unit or ""}
     else:
-     audit["figure_data"] = None
-   elif target_col: fig_reason = "no group column: grouped bar chart needs a group column; scatter chart not attempted"
-   audit.setdefault("figure_data", None)
-   if skipped_chart_groups:
+      audit["figure_data"] = None
+  elif target_col: fig_reason = "no group column: grouped bar chart needs a group column; scatter chart not attempted"
+  audit.setdefault("figure_data", None)
+  if skipped_chart_groups:
     run.limitations.append("Group(s) %r have no valid values and are not drawn in the chart." % skipped_chart_groups)
-   if not run.chart_ok:
+  if not run.chart_ok:
     audit["figure_error"] = fig_reason or "no plottable structure found"
     run.limitations.append("No chart: %s. Tables/audit are complete; install matplotlib to regenerate." % audit["figure_error"])
-   run.check("figure_nonempty", run.chart_ok)
-   m = OrderedDict([("series", len(audit.get("figure_data", {}).get("labels", [])) if audit.get("figure_data") else 0),
-     ("samples", sum(audit.get("figure_data", {}).get("n", [])) if audit.get("figure_data") else 0),
-     ("output_bytes", (out / run.paths["chart"]).stat().st_size if (run.chart_ok and (out / run.paths["chart"]).is_file()) else 0),
-     ("diagnosis", OrderedDict([("step_changed", bool(run.chart_ok)), ("origin", "artifact_only" if run.chart_ok else "chart_unavailable"),
-       ("explanation", "bar chart of mean +/- sample SD taken from summary.csv; no reported number is recomputed here")]))])
-   locals_state = OrderedDict([("fig_reason", fig_reason), ("skipped_chart_groups", skipped_chart_groups)])
-   ledger.end("chart", h_chart, step_outputs(run, [run.paths["chart"]], optional=(run.paths["chart"],)), locals_state, metrics=m,
-     inputs=[{"path": run.paths["summary"], "sha256": sha256_file(out / run.paths["summary"])}], elapsed=time.time() - t_step)
-  except Exception as exc:
-   ledger.fail("chart", h_chart, exc); raise
- # ---- stage 5: report (recomputation check, status, provenance, report.md) ----
- chart_sha = sha256_file(out / run.paths["chart"]) if (run.chart_ok and (out / run.paths["chart"]).is_file()) else "-"
- h_report = ledger.hash_inputs([("clean", sha256_file(out / run.paths["cleaned"])), ("summary", sha256_file(out / run.paths["summary"])),
-   ("chart", chart_sha), ("state", sha256_text(json_stable(run_snapshot(run)))),
-   ("summary_rows", sha256_text(json_stable(summary_rows))), ("stage", "report")])
- st = ledger.begin("report", h_report)
- if st is not None:
-  run.provenance = st.get("provenance") or []
- else:
-  t_step = time.time()
-  try:
-   recompute_ok = True
-   if group_col:
-    recompute_ok = recompute_group_rows(out / run.paths["cleaned"], group_col, value_col, [(r[0], r[1], r[2], r[3]) for r in summary_rows])
-   else:
+  run.check("figure_nonempty", run.chart_ok)
+  recompute_ok = True
+  if group_col:
+    recompute_ok = recompute_group_rows(clean_path, group_col, value_col, [(r[0], r[1], r[2], r[3]) for r in summary_rows])
+  else:
     rec_cols = OrderedDict()
-    for r in read_csv_dicts(out / run.paths["cleaned"]):
-     for c in numeric_cols:
-      d = to_decimal(r[c])[0]
-      if d is not None: rec_cols.setdefault(c, []).append(d)
+    for r in read_csv_dicts(clean_path):
+      for c in numeric_cols:
+        d = to_decimal(r[c])[0]
+        if d is not None: rec_cols.setdefault(c, []).append(d)
     for row in summary_rows:
-     xs = rec_cols.get(row[0], [])
-     if len(xs) != row[1]: recompute_ok = False
-     elif xs and row[2]:
-      m = float(sum(xs, Decimal(0)) / len(xs))
-      if abs(m - float(row[2])) > 1e-6 * max(1.0, abs(m)): recompute_ok = False
-   run.check("summary_recomputed_from_clean_csv", recompute_ok)
-   if not recompute_ok:
+      xs = rec_cols.get(row[0], [])
+      if len(xs) != row[1]: recompute_ok = False
+      elif xs and row[2]:
+        m = float(sum(xs, Decimal(0)) / len(xs))
+        if abs(m - float(row[2])) > 1e-6 * max(1.0, abs(m)): recompute_ok = False
+  run.check("summary_recomputed_from_clean_csv", recompute_ok)
+  if not recompute_ok:
     run.status = "failed"
     run.limitations.append("Recomputation from clean.csv mismatches summary.csv; status forced to failed.")
-   elif run.status != "failed": run.status = "ok" if run.chart_ok else "partial"
-   src_note = (("SQLite table `%s` opened read-only (sha256 unchanged); SQL in `sqlite_queries.sql`." % audit.get("sqlite_table"))
-         if db_path is not None else ("Table file `%s` (sha256 `%s`, delimiter %s, encoding %s)."
-         % (audit["input"]["file"], audit["input"]["sha256"], repr(table.get("delimiter")), table.get("encoding"))))
-   prov = provenance_rows_b(run, summary_rows, audit, value_col, group_col, target_col, len(table["rows"]))
-   run.provenance = prov
-   sections = [ ("Status and data source", [ "Status: **%s** (mode: single-table multi-step analysis)." % run.status, "", "- Input: %s" % src_note,
-       "- Rows: %d raw, %d after exact-duplicate removal; %d column(s)." % (audit["profile"]["rows_raw"], audit["profile"]["rows_clean"], len(table["columns"])),
-       "- Value column `%s`; group column `%s`; numeric columns %r." % (value_col, group_col or "(none)", numeric_cols),
-       "- Duplicates removed with row indices; missing cells never imputed; clean.csv keeps all deduplicated rows.",
-       "- Environment: %s." % env_summary()]),
-     ("Summary statistics (unit %s, sample SD n-1)" % (target_unit or source_unit or "raw"), md_table(summary_header, summary_rows))]
-   w = audit.get("welch")
-   if w:
+  elif run.status != "failed": run.status = "ok" if run.chart_ok else "partial"
+  src_note = (("SQLite table `%s` opened read-only (sha256 unchanged); SQL in `sqlite_queries.sql`." % audit.get("sqlite_table"))
+        if db_path is not None else ("Table file `%s` (sha256 `%s`, delimiter %s, encoding %s)."
+        % (audit["input"]["file"], audit["input"]["sha256"], repr(table.get("delimiter")), table.get("encoding"))))
+  sections = [ ("Status and data source", [ "Status: **%s** (mode: single-table multi-step analysis)." % run.status, "", "- Input: %s" % src_note,
+      "- Rows: %d raw, %d after exact-duplicate removal; %d column(s)." % (audit["profile"]["rows_raw"], audit["profile"]["rows_clean"], len(table["columns"])),
+      "- Value column `%s`; group column `%s`; numeric columns %r." % (value_col, group_col or "(none)", numeric_cols),
+      "- Duplicates removed with row indices; missing cells never imputed; clean.csv keeps all deduplicated rows.",
+      "- Environment: %s." % env_summary()]),
+    ("Summary statistics (unit %s, sample SD n-1)" % (target_unit or source_unit or "raw"), md_table(summary_header, summary_rows))]
+  if audit.get("welch"):
+    w = audit["welch"]
     key = "t" if "t" in w else "F"
     df_txt = ("%.3f" % w["df"]) if w.get("df") is not None else ("%s/%s" % (w.get("df1"), w.get("df2")))
     sections.append(("Group comparison (Welch)", ["- %s = %s, df = %s, p = %s. %s" % (
       key, ("%.6g" % w[key]) if w.get(key) is not None else "NA", df_txt, ("%.6g" % w["p"]) if w.get("p") is not None else "NA", w["note"])]))
-   corr = audit.get("correlation")
-   if corr:
+  if corr:
     sections.append(("Pearson correlation (pairwise complete)", md_table([""] + corr["columns"],
       [[corr["columns"][i]] + [("%.4f" % v) if v is not None else "" for v in corr["r"][i]] for i in range(len(corr["columns"]))])))
-   regression = audit.get("regression")
-   if regression and not regression.get("singular"):
+  if regression and not regression.get("singular"):
     sections.append(("OLS regression on %s" % target_col, md_table(["term", "coef", "SE", "t", "p"],
       [["%s" % t["term"], "%.8g" % t["coef"], "%.8g" % t["se"], "%.4f" % t["t"] if t.get("t") is not None else "",
        "%.6g" % t["p"] if t.get("p") is not None else ""] for t in regression["terms"]]) + [ "- R^2 = %.6f, adjusted R^2 = %.6f, residual SE = %.6g on %d df (n = %d)."
       % (regression["r_squared"], regression["adj_r_squared"], regression["residual_se"], regression["residual_df"], regression["n"])]))
-   sections.extend([ ("Step ledger (process evidence)", md_table(["step", "status", "input shape", "output shape", "change origin", "input sha256", "outputs (sha256)"], ledger.report_rows())),
-     ("Number provenance (report -> step -> table)", provenance_table(prov)),
-     ("Limitations", ["- " + x for x in run.limitations]), ("Reproducibility", [ "- Script `%s` v%s copied to the code path; audit `%s`; log `%s`."
-       % (Path(run.script).name, VERSION, run.paths["audit"], run.paths["log"]),
-       "- Reproduce: `python pipeline.py --case <case.json> --out <out>` (add `--target <col>` for the regression; `--resume` reuses unchanged steps; `--verify` replays and compares hashes).", "- UTF-8 comma CSV, %d significant digits; JSON UTF-8." % SIG])])
-   ensure_default_limitation(run)
-   write_text(out / run.paths["report"], render_report("D4 single-table analysis report (case %s)" % run.cid, sections))
-   run.ev("report written")
-   m = OrderedDict([("sections", len(sections)), ("limitations", len(run.limitations)),
-     ("output_bytes", (out / run.paths["report"]).stat().st_size if (out / run.paths["report"]).is_file() else 0),
-     ("diagnosis", OrderedDict([("step_changed", False), ("origin", "artifact_only"),
-       ("explanation", "report rendered from summary.csv / audit.json values; every reported number is listed in the provenance table")]))])
-   locals_state = OrderedDict([("provenance", prov)])
-   ledger.end("report", h_report, step_outputs(run, [run.paths["report"]]), locals_state, metrics=m,
-     inputs=[{"path": run.paths["cleaned"], "sha256": sha256_file(out / run.paths["cleaned"])},
-             {"path": run.paths["summary"], "sha256": sha256_file(out / run.paths["summary"])},
-             {"path": run.paths["chart"], "sha256": chart_sha}],
-     elapsed=time.time() - t_step)
-  except Exception as exc:
-   ledger.fail("report", h_report, exc); raise
-
+  sections.extend([ ("Limitations", ["- " + x for x in run.limitations]), ("Reproducibility", [ "- Script `%s` v%s copied to the code path; audit `%s`; log `%s`."
+      % (Path(run.script).name, VERSION, run.paths["audit"], run.paths["log"]),
+      "- Reproduce: `python pipeline.py --case <case.json> --out <out>` (add `--target <col>` for the regression).", "- UTF-8 comma CSV, %d significant digits; JSON UTF-8." % SIG])])
+  ensure_default_limitation(run)
+  write_text(out / run.paths["report"], render_report("D4 single-table analysis report (case %s)" % run.cid, sections))
+  run.ev("report written")
+# main
 def list_sqlite_tables(db_path):
   con = sqlite3.connect("file:%s?mode=ro" % Path(db_path).resolve().as_posix(), uri=True)
   try:
@@ -2100,128 +1529,6 @@ def discover_data(args, base_dir, cfg):
   if len(csvs) > 1:
     raise NeedsConfig("multiple table files found (%s); pass --input <file>" % ", ".join(f.name for f in csvs))
   return None, None
-def load_json_safe(path):
-  try:
-    return read_json(path)
-  except Exception:
-    return None
-def build_cmd(args):
-  """Reconstructed invocation for steps.jsonl (basenames only: no host paths)."""
-  parts = ["python", "pipeline.py"]
-  for flag, val in (("--case", args.case), ("--input", args.input), ("--db", args.db), ("--task", args.task),
-                    ("--config", args.config), ("--table", args.table), ("--group", args.group),
-                    ("--value", args.value), ("--target", args.target), ("--repeat-policy", args.repeat_policy),
-                    ("--out", args.out)):
-    if not val: continue
-    if flag == "--repeat-policy":
-      label = str(val)
-    else:
-      name = Path(str(val)).name
-      label = name if name and name not in (".", "..") else str(val)
-    parts += [flag, label]
-  if args.resume: parts.append("--resume")
-  if args.verify: parts.append("--verify")
-  return " ".join(parts)
-def record_uncaught(run, exc):
-  """An exception that escaped outside a stage still lands as a failed step in
-  result.json (completed steps and the failed step stay visible)."""
-  led = run.ledger
-  if led is None or led.has_failure(): return
-  name = "dispatch" if not led.records else "pipeline"
-  led.fail(name, led.hash_inputs([("stage", "uncaught")]), exc)
-def run_verify(run, args, result, rc):
-  """Replay the whole chain into a temporary directory and compare artifacts.
-  A mismatch rewrites result.json as status=failed, stage=verify (never keeps
-  the old success status) and returns exit code 1."""
-  out = Path(args.out)
-  if rc != 0:
-    verify = OrderedDict([("status", "skipped"),
-      ("reason", "primary run exited %d (status=%s); nothing trustworthy to replay" % (rc, result.get("status"))),
-      ("checked", []), ("mismatches", []), ("steps_match", None)])
-    write_json(out / VERIFY_FILE, verify)
-    result["verify"] = OrderedDict([("status", "skipped"), ("file", VERIFY_FILE), ("reason", verify["reason"])])
-    write_json(out / "result.json", result)
-    return rc, result
-  tmp = tempfile.mkdtemp(prefix="d4_verify_")
-  inner_argv = []
-  for flag, val in (("--case", args.case), ("--input", args.input), ("--db", args.db), ("--task", args.task),
-                    ("--table", args.table), ("--group", args.group), ("--value", args.value),
-                    ("--target", args.target), ("--config", args.config), ("--repeat-policy", args.repeat_policy)):
-    if val: inner_argv += [flag, val]
-  inner_argv += ["--out", tmp]
-  buf_out, buf_err = io.StringIO(), io.StringIO()
-  try:
-    with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
-      inner_rc = main(inner_argv)
-  except Exception as exc:
-    inner_rc = 1
-    buf_err.write("%s: %s" % (type(exc).__name__, exc))
-  checks, mismatches, steps_match = [], [], False
-  def compare_path(rel):
-    op, np_ = out / rel, Path(tmp) / rel
-    if not op.is_file(): return
-    osha = sha256_file(op)
-    nsha = sha256_file(np_) if np_.is_file() else None
-    ok = (osha == nsha)
-    checks.append(OrderedDict([("path", rel), ("outer_sha256", osha), ("replay_sha256", nsha), ("match", ok)]))
-    if not ok: mismatches.append(rel)
-  if inner_rc != 0:
-    mismatches.append("replay_run_exit_%d" % inner_rc)
-  else:
-    rels = []
-    for k in CONTRACT_KEYS:
-      if k == "log": continue
-      v = result.get(k)
-      if isinstance(v, str) and v: rels.append(v)
-    for p in sorted(out.iterdir()):
-      if p.is_file() and (p.name.startswith("input_snapshot") or p.name in ("sqlite_queries.sql", "config_template.json")):
-        rels.append(p.name)
-    for rel in list(OrderedDict.fromkeys(rels)):
-      compare_path(rel)
-    op, np_ = out / "result.json", Path(tmp) / "result.json"
-    if op.is_file() and np_.is_file():
-      ro, rn = load_json_safe(op), load_json_safe(np_)
-      for r in (ro, rn):
-        if isinstance(r, dict):
-          r.pop("verify", None); r.pop("steps", None)
-      ok = json_stable(ro) == json_stable(rn)
-      checks.append(OrderedDict([("path", "result.json (verify/steps stripped)"), ("match", ok)]))
-      if not ok:
-        mismatches.append("result.json")
-        if isinstance(ro, dict) and isinstance(rn, dict):
-          diff_keys = sorted(set(ro) ^ set(rn)) or sorted(k for k in ro if json_stable(ro.get(k)) != json_stable(rn.get(k)))
-          mismatches.extend("result.json:%s" % k for k in diff_keys[:10])
-    def step_keys(p):
-      rows = []
-      if p.is_file():
-        for line in p.read_text(encoding="utf-8").splitlines():
-          if not line.strip(): continue
-          try: rec = json.loads(line)
-          except Exception: continue
-          rows.append(json_stable(OrderedDict([("step", rec.get("step")), ("input_sha256", rec.get("input_sha256")),
-            ("outputs", rec.get("outputs") or []), ("metrics", rec.get("metrics") or {})])))
-      return rows
-    steps_match = (step_keys(out / STEPS_FILE) == step_keys(Path(tmp) / STEPS_FILE))
-    checks.append(OrderedDict([("path", STEPS_FILE + " key fields (step/input_sha256/outputs/metrics)"), ("match", steps_match)]))
-    if not steps_match: mismatches.append(STEPS_FILE)
-  verify = OrderedDict([("status", "pass" if (inner_rc == 0 and not mismatches) else "fail"),
-    ("replay_exit", inner_rc), ("checked", checks), ("mismatches", mismatches), ("steps_match", steps_match)])
-  write_json(out / VERIFY_FILE, verify)
-  if verify["status"] == "pass":
-    result["verify"] = OrderedDict([("status", "pass"), ("file", VERIFY_FILE),
-      ("matched", sum(1 for c in checks if c.get("match"))), ("mismatches", [])])
-  else:
-    result["status"] = "failed"
-    result["stage"] = "verify"
-    msg = "verify replay mismatch: " + (", ".join(mismatches[:10]) if mismatches else "replay run exit %d" % inner_rc)
-    result["errors"] = list(result.get("errors") or []) + [msg]
-    result["limitations"] = list(result.get("limitations") or []) + [
-      "Verification replay did not reproduce the delivered artifacts; status forced to failed (stage=verify)."]
-    result["verify"] = OrderedDict([("status", "fail"), ("file", VERIFY_FILE),
-      ("matched", sum(1 for c in checks if c.get("match"))), ("mismatches", mismatches[:20])])
-  write_json(out / "result.json", result)
-  shutil.rmtree(tmp, ignore_errors=True)
-  return (0 if verify["status"] == "pass" else 1), result
 def main(argv=None):
   ap = argparse.ArgumentParser(description="D4 dual-mode multi-step scientific data analysis pipeline")
   for a, h in (("--case", "case.json path (case_id / output_contract / status words)"), ("--input", "input directory, SQLite file, CSV/TSV file or case.json"),
@@ -2233,8 +1540,6 @@ def main(argv=None):
         ("--repeat-policy", "mode A repeated-measurement keys: exclude (strict 1:1, default) or average (per-key mean + within-key SD)"),
         ("--out", "output directory")):
     ap.add_argument(a, help=h, required=(a == "--out"), choices=(("exclude", "average") if a == "--repeat-policy" else None))
-  ap.add_argument("--resume", action="store_true", help="reuse completed steps from .checkpoint.json whose input hash and output hashes are unchanged; a changed input hash recomputes that step and all downstream steps")
-  ap.add_argument("--verify", action="store_true", help="replay the whole chain into a temporary directory, compare artifact SHA-256 values, result.json and steps.jsonl key fields; a mismatch rewrites result.json as failed (stage=verify) and exits 1")
   args = ap.parse_args(argv)
   cfg = dict(DEFAULT_CONFIG)
   cfg_load_error = None
@@ -2290,16 +1595,11 @@ def main(argv=None):
         if str(raw) not in fallback: fallback[str(raw)] = None
       fallback["script_version"] = VERSION
       fallback["inputs"] = {}
-      fallback["steps"] = []
       write_json(out_dir / "result.json", fallback)
     except Exception as exc2:
       print("ERROR: could not write result.json: %s: %s" % (type(exc2).__name__, exc2), file=sys.stderr)
     print("ERROR: run could not be initialised: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
     return 1
-  run.ledger = StepLedger(run, args.resume, build_cmd(args))
-  run.ledger.task_text = ""
-  write_partial_skeleton(run)
-  task_text = ""
   try:
     for p in (args.case, args.input, args.db, args.task, args.config):
       if p: run.roots.append(Path(p).resolve().parent)
@@ -2315,19 +1615,6 @@ def main(argv=None):
       raise PipelineError("task file not found: %s" % args.task)
     elif (base_dir / "task.md").is_file(): task_text = read_text(base_dir / "task.md")
     else: task_text = ""
-    run.ledger.task_text = task_text
-    t_dispatch = time.time()
-    mode_label = "sqlite" if db_path is not None else ("table_file" if csv_path is not None else "none")
-    dispatch_hash = run.ledger.hash_inputs([("stage", "dispatch"),
-      ("case", sha256_file(case_path) if case_path and os.path.isfile(case_path) else "-"),
-      ("data", sha256_file(db_path or csv_path) if (db_path or csv_path) else "-")])
-    run.ledger.end("dispatch", dispatch_hash, [], OrderedDict([("mode_input", mode_label)]),
-      metrics=OrderedDict([
-        ("inputs", [{"path": Path(p).name, "sha256": sha256_file(p)} for p in (args.case, args.task, args.config, db_path, csv_path) if p and os.path.isfile(p)]),
-        ("diagnosis", OrderedDict([("step_changed", False), ("origin", "none"),
-          ("explanation", "input discovery + case/task/config load; no data row was read or changed in this step")]))]),
-      inputs=[{"path": Path(p).name, "sha256": sha256_file(p)} for p in (case_path, args.task, args.config, db_path, csv_path) if p and os.path.isfile(p)],
-      elapsed=time.time() - t_dispatch)
     if db_path is not None:
       tables = list_sqlite_tables(db_path)
       if cfg.get("table"): run_mode_b(run, db_path, None, task_text)
@@ -2341,23 +1628,11 @@ def main(argv=None):
                  "or --config main_table/lookup_table for alignment" % (len(tables), ", ".join(tables)), {"table": tables})
     elif csv_path is not None: run_mode_b(run, None, csv_path, task_text)
     else: raise PipelineError("no input data file found (pass --db or --input)")
-  except NeedsConfig as exc:
-    run.fail_needs_config(exc)
-    record_uncaught(run, exc)
-  except (PipelineError, sqlite3.Error, OSError, ValueError) as exc:
-    run.fail(exc)
-    record_uncaught(run, exc)
-  except Exception as exc:  # last-resort: any unexpected error still yields a valid result.json
-    run.fail(exc)
-    record_uncaught(run, exc)
+  except NeedsConfig as exc: run.fail_needs_config(exc)
+  except (PipelineError, sqlite3.Error, OSError, ValueError) as exc: run.fail(exc)
+  except Exception as exc: run.fail(exc)  # last-resort: any unexpected error still yields a valid result.json
   result = finalize(run)
-  rc = 0 if run.status in ("ok", "partial") else (2 if run.status == "needs_config" else 1)
-  verify_rc = None
-  if args.verify:
-    verify_rc, result = run_verify(run, args, result, rc)
-    rc = verify_rc
-  summary = {"case_id": result["case_id"], "status": result["status"], "errors": run.errors, "limitations": result["limitations"][:4]}
-  if args.verify: summary["verify"] = (result.get("verify") or {}).get("status")
-  print(json.dumps(summary, ensure_ascii=False))
-  return rc
+  print(json.dumps({"case_id": result["case_id"], "status": result["status"], "errors": run.errors, "limitations": result["limitations"][:4]}, ensure_ascii=False))
+  if run.status in ("ok", "partial"): return 0
+  return 2 if run.status == "needs_config" else 1
 if __name__ == "__main__": sys.exit(main())
